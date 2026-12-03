@@ -3,6 +3,24 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// FxHash: the tile key is three u32s; SipHash showed up in profiles.
+#[derive(Default)]
+struct Fx(u64);
+impl Hasher for Fx {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for &x in b { self.write_u64(x as u64) } }
+    fn write_u32(&mut self, v: u32) { self.write_u64(v as u64) }
+    fn write_u64(&mut self, v: u64) { self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95) }
+}
+type TileMap = HashMap<(u32, u32, u32), Arc<Entry>, BuildHasherDefault<Fx>>;
+
+/// sRGB u8 -> linear, replacing a per-pixel powf.
+fn to_linear() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)))
+}
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +68,8 @@ thread_local! {
     /// The last tile this thread found missing. Repeated misses for the same
     /// key skip the `requests` lock (at most one lock per tile per thread
     /// until another miss replaces it).
+    /// (cache addr, stamp, wanted key) -> loaded tile used for it.
+    static LAST_HIT: std::cell::RefCell<Option<((usize, u64, (u32, u32, u32)), (u32, u32, u32), Arc<Entry>)>> = const { std::cell::RefCell::new(None) };
     static LAST_MISS: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
 }
 
@@ -59,7 +79,7 @@ pub struct TileCache {
     template: String,
     max_zoom: u32,
     max_tiles: usize,
-    tiles: RwLock<HashMap<(u32, u32, u32), Arc<Entry>>>,
+    tiles: RwLock<TileMap>,
     requests: Mutex<Requests>,
     stamp: AtomicU64,
 }
@@ -71,7 +91,7 @@ impl TileCache {
             template: template.to_string(),
             max_zoom,
             max_tiles,
-            tiles: RwLock::new(HashMap::new()),
+            tiles: RwLock::new(TileMap::default()),
             requests: Mutex::new(Requests::default()),
             stamp: AtomicU64::new(0),
         }
@@ -121,6 +141,29 @@ impl TileCache {
     }
 
     /// Queue `key` for the fetcher unless this thread just did so.
+    /// Finest loaded ancestor of `want` (requesting `want` itself if missing).
+    fn lookup(&self, want: (u32, u32, u32), fx: f64, fy: f64) -> Option<((u32, u32, u32), Arc<Entry>)> {
+        let tiles = self.tiles.read().unwrap();
+        if !tiles.contains_key(&want) {
+            self.request_missing(want);
+        }
+        let z = want.0;
+        for zz in (0..=z).rev() {
+            let scale = (1u64 << (z - zz)) as f64;
+            let m = 1i64 << zz;
+            let tx = ((fx / scale).floor() as i64).clamp(0, m - 1) as u32;
+            let ty = ((fy / scale).floor() as i64).clamp(0, m - 1) as u32;
+            if let Some(e) = tiles.get(&(zz, tx, ty)) {
+                let stamp = self.stamp.load(Ordering::Relaxed);
+                if e.stamp.load(Ordering::Relaxed) != stamp {
+                    e.stamp.store(stamp, Ordering::Relaxed);
+                }
+                return Some(((zz, tx, ty), e.clone()));
+            }
+        }
+        None
+    }
+
     fn request_missing(&self, key: (u32, u32, u32)) {
         if LAST_MISS.with(|last| last.get() == Some(key)) {
             return;
@@ -187,59 +230,47 @@ impl Imagery for TileCache {
         let (fx, fy) = tile_xy(lat, lon, z);
         let n = 1i64 << z;
         let want = (
+            z,
             (fx.floor() as i64).clamp(0, n - 1) as u32,
             (fy.floor() as i64).clamp(0, n - 1) as u32,
         );
-
-        // One read lock for the whole lookup. Only a miss touches `requests`.
-        let tiles = self.tiles.read().unwrap();
-        let key = (z, want.0, want.1);
-        if !tiles.contains_key(&key) {
-            self.request_missing(key);
-        }
-
-        // Walk up to the finest loaded ancestor of the requested tile.
-        for zz in (0..=z).rev() {
-            let scale = 2f64.powi((z - zz) as i32);
-            let (gx, gy) = (fx / scale, fy / scale);
-            let m = 1i64 << zz;
-            let tx = (gx.floor() as i64).clamp(0, m - 1) as u32;
-            let ty = (gy.floor() as i64).clamp(0, m - 1) as u32;
-            let key = (zz, tx, ty);
-            let Some(entry) = tiles.get(&key) else {
-                continue;
-            };
-
-            // LRU touch via a cheap relaxed store; no lock needed.
-            let stamp = self.stamp.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(stamp, Ordering::Relaxed);
-
-            // Bilinear sample in pixel-center coordinates.
-            let px = ((gx - tx as f64) * S as f64 - 0.5).clamp(0.0, 255.0);
-            let py = ((gy - ty as f64) * S as f64 - 0.5).clamp(0.0, 255.0);
-            let (x0, y0) = (px.floor() as usize, py.floor() as usize);
-            let (x1, y1) = ((x0 + 1).min(S - 1), (y0 + 1).min(S - 1));
-            let (wx, wy) = (px - x0 as f64, py - y0 as f64);
-            let rgb = &entry.rgb;
-            let at = |xx: usize, yy: usize| {
-                let i = (yy * S + xx) * 3;
-                [
-                    rgb[i] as f64 / 255.0,
-                    rgb[i + 1] as f64 / 255.0,
-                    rgb[i + 2] as f64 / 255.0,
-                ]
-            };
-            let (p00, p10, p01, p11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-            let mut out = [0f32; 3];
-            for c in 0..3 {
-                let top = p00[c] + (p10[c] - p00[c]) * wx;
-                let bot = p01[c] + (p11[c] - p01[c]) * wx;
-                out[c] = (top + (bot - top) * wy).powf(2.2) as f32; // sRGB -> linear
+        // `stamp` changes on every insert (the only place tiles are added or evicted),
+        // so a thread's last lookup stays valid while it is unchanged: no shared lock per pixel.
+        let id = (self as *const Self as usize, self.stamp.load(Ordering::Relaxed), want);
+        let (hit, entry) = LAST_HIT.with(|c| {
+            if let Some((cid, hit, e)) = &*c.borrow() {
+                if *cid == id {
+                    return Some((*hit, e.clone()));
+                }
             }
-            return Some(out);
+            let found = self.lookup(want, fx, fy);
+            *c.borrow_mut() = found.as_ref().map(|(k, e)| (id, *k, e.clone()));
+            found
+        })?;
+        let scale = (1u64 << (z - hit.0)) as f64;
+        let (gx, gy) = (fx / scale, fy / scale);
+        let (tx, ty) = (hit.1, hit.2);
+        let rgb = &entry.rgb;
+        // Bilinear sample in pixel-center coordinates.
+        let px = ((gx - tx as f64) * S as f64 - 0.5).clamp(0.0, 255.0);
+        let py = ((gy - ty as f64) * S as f64 - 0.5).clamp(0.0, 255.0);
+        let (x0, y0) = (px.floor() as usize, py.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(S - 1), (y0 + 1).min(S - 1));
+        let (wx, wy) = (px - x0 as f64, py - y0 as f64);
+        let lin = to_linear();
+        let at = |xx: usize, yy: usize| {
+            let i = (yy * S + xx) * 3;
+            [lin[rgb[i] as usize] as f64, lin[rgb[i + 1] as usize] as f64, lin[rgb[i + 2] as usize] as f64]
+        };
+        let (p00, p10, p01, p11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        let mut out = [0f32; 3];
+        for c in 0..3 {
+            let top = p00[c] + (p10[c] - p00[c]) * wx;
+            let bot = p01[c] + (p11[c] - p01[c]) * wx;
+            out[c] = (top + (bot - top) * wy) as f32; // already linear
         }
-        None
-    }
+    Some(out)
+}
 }
 
 /// Background thread: fetch wanted tiles with curl, at most four at a time.

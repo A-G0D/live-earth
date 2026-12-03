@@ -146,7 +146,14 @@ fn to_vec3(d: DVec3) -> Vec3 {
     Vec3::new(d.x as f32, d.y as f32, d.z as f32)
 }
 
+/// Linear -> sRGB u8 through a 16384-entry table; the powf was a top profile entry.
 fn srgb(c: f64) -> u8 {
+    static T: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| (0..16384).map(|i| srgb_exact(i as f64 / 16383.0)).collect());
+    t[(c.clamp(0.0, 1.0) * 16383.0 + 0.5) as usize]
+}
+
+fn srgb_exact(c: f64) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let s = if c <= 0.0031308 {
         12.92 * c
@@ -249,14 +256,17 @@ pub fn render_earth(scene: &EarthScene, cam: &EarthCam, w: usize, h: usize) -> V
         .unwrap_or(1)
         .max(1)
         .min(h);
-    let rows = (h + threads - 1) / threads;
+    // 8-row chunks pulled on demand: P- and E-cores finish together instead of waiting on the slowest band.
+    const CHUNK: usize = 8;
+    let work = std::sync::Mutex::new(buf.chunks_mut(CHUNK * w * 4).enumerate());
     std::thread::scope(|scope| {
-        for (band, out) in buf.chunks_mut(rows * w * 4).enumerate() {
-            let view = &view;
-            scope.spawn(move || {
+        for _ in 0..threads {
+            let (view, work) = (&view, &work);
+            scope.spawn(move || loop {
+                let Some((band, out)) = work.lock().unwrap().next() else { break };
                 for (i, px) in out.chunks_mut(4).enumerate() {
                     let x = i % w;
-                    let y = band * rows + i / w;
+                    let y = band * CHUNK + i / w;
                     let c = shade(scene, view, sun, x, y, w, h);
                     px[0] = srgb(c[2]);
                     px[1] = srgb(c[1]);
