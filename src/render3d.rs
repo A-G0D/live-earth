@@ -1,4 +1,4 @@
-//! CPU raytracer: one sphere against a black background, multi-light Blinn-Phong with hard shadows.
+//! CPU raytracer: one matte grey sphere (the moon) against a black background, single-light Blinn-Phong with hard shadows.
 use std::ops::{Add, Mul, Neg, Sub};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -89,54 +89,24 @@ pub struct Light { pub name: &'static str, pub kind: LightKind, pub color: Vec3,
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub sphere_center: Vec3, pub sphere_radius: f32, pub sphere_color: Vec3,
+    /// Weight of the Blinn-Phong specular term; 0 gives a perfectly matte surface.
+    pub sphere_specular: f32,
     pub ambient: Vec3,
     pub lights: Vec<Light>,
 }
 
 impl Scene {
-    /// Unit sphere at origin, no floor, black background, zero ambient, exactly 6 lights in this order:
-    /// "Key" warm directional (casts shadow), "Fill" cool directional, "Rim" from behind, "Point" point light at (2,3,2) (casts shadow),
-    /// "Far" white point light at (-60,40,80) with intensity 3.0 (casts shadow, no distance falloff),
-    /// "Under" soft cool directional traveling upward (0,1,0) at intensity 0.45 (no shadow).
+    /// The moon: neutral grey matte unit sphere at origin, no floor, black background, zero ambient,
+    /// exactly one light: "Far", a white point light at (-60,40,80) with intensity 3.0
+    /// (casts shadow, no distance falloff).
     pub fn standard() -> Self {
         Self {
             sphere_center: Vec3::new(0.0, 0.0, 0.0),
             sphere_radius: 1.0,
-            sphere_color: Vec3::new(0.9, 0.35, 0.3),
+            sphere_color: Vec3::new(0.6, 0.6, 0.6),
+            sphere_specular: 0.0,
             ambient: Vec3::new(0.0, 0.0, 0.0),
             lights: vec![
-                Light {
-                    name: "Key",
-                    kind: LightKind::Directional { dir: Vec3::new(-0.5, -1.0, -0.4).normalize() },
-                    color: Vec3::new(1.0, 0.9, 0.75),
-                    intensity: 1.2,
-                    enabled: true,
-                    casts_shadow: true,
-                },
-                Light {
-                    name: "Fill",
-                    kind: LightKind::Directional { dir: Vec3::new(0.8, -0.3, -0.5).normalize() },
-                    color: Vec3::new(0.55, 0.7, 1.0),
-                    intensity: 0.55,
-                    enabled: true,
-                    casts_shadow: false,
-                },
-                Light {
-                    name: "Rim",
-                    kind: LightKind::Directional { dir: Vec3::new(0.0, -0.2, 1.0).normalize() },
-                    color: Vec3::new(0.85, 0.9, 1.0),
-                    intensity: 0.8,
-                    enabled: true,
-                    casts_shadow: false,
-                },
-                Light {
-                    name: "Point",
-                    kind: LightKind::Point { pos: Vec3::new(2.0, 3.0, 2.0) },
-                    color: Vec3::new(1.0, 0.95, 0.85),
-                    intensity: 1.0,
-                    enabled: true,
-                    casts_shadow: true,
-                },
                 Light {
                     name: "Far",
                     kind: LightKind::Point { pos: Vec3::new(-60.0, 40.0, 80.0) },
@@ -144,14 +114,6 @@ impl Scene {
                     intensity: 3.0,
                     enabled: true,
                     casts_shadow: true,
-                },
-                Light {
-                    name: "Under",
-                    kind: LightKind::Directional { dir: Vec3::new(0.0, 1.0, 0.0).normalize() },
-                    color: Vec3::new(0.6, 0.7, 1.0),
-                    intensity: 0.45,
-                    enabled: true,
-                    casts_shadow: false,
                 },
             ],
         }
@@ -239,7 +201,7 @@ fn shade_surface(
         if specular {
             let half = (toward + view).normalize();
             let ndoth = normal.dot(half).max(0.0);
-            color = color + radiance * ndoth.powf(64.0);
+            color = color + radiance * scene.sphere_specular * ndoth.powf(64.0);
         }
     }
     color
