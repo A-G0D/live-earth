@@ -22,7 +22,7 @@ fn to_linear() -> &'static [f32; 256] {
     T.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)))
 }
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -32,7 +32,7 @@ use crate::geo::tile_xy;
 
 const S: usize = 256;
 const TILE_BYTES: usize = S * S * 3;
-const PENDING_CAP: usize = 256;
+const PENDING_CAP: usize = 1024;
 
 /// Replace `{z}`, `{x}` and `{y}` in a tile URL template.
 pub fn tile_url(template: &str, z: u32, x: u32, y: u32) -> String {
@@ -138,6 +138,46 @@ impl TileCache {
             req.pending.remove(t);
         }
         out
+    }
+
+    /// Queue every tile within `r` of the tile containing `(lat, lon)` at zoom
+    /// `z`, skipping tiles already cached or queued. Farthest tiles go first
+    /// and the centre lands last, so the fetcher (which serves the newest
+    /// request first) fetches the most important tile first.
+    pub fn prefetch(&self, lat: f64, lon: f64, z: u32, r: u32) {
+        if z > self.max_zoom {
+            return;
+        }
+        let (fx, fy) = tile_xy(lat, lon, z);
+        let n = 1i64 << z;
+        let cx = (fx.floor() as i64).clamp(0, n - 1);
+        let cy = (fy.floor() as i64).clamp(0, n - 1);
+        let r = r as i64;
+        // Clipping to the valid tile range gives the ring with no duplicates.
+        let (x0, x1) = ((cx - r).max(0), (cx + r).min(n - 1));
+        let (y0, y1) = ((cy - r).max(0), (cy + r).min(n - 1));
+        let mut ring = Vec::new();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                ring.push((d, (z, x as u32, y as u32)));
+            }
+        }
+        ring.sort_by_key(|&(d, _)| std::cmp::Reverse(d));
+
+        let tiles = self.tiles.read().unwrap();
+        let mut req = self.requests.lock().unwrap();
+        for (_, key) in ring {
+            if tiles.contains_key(&key) {
+                continue;
+            }
+            if req.pending.len() >= PENDING_CAP {
+                break;
+            }
+            if req.pending.insert(key) {
+                req.wanted.push(key);
+            }
+        }
     }
 
     /// Queue `key` for the fetcher unless this thread just did so.
@@ -273,52 +313,71 @@ impl Imagery for TileCache {
 }
 }
 
-/// Background thread: fetch wanted tiles with curl, at most four at a time.
+/// Background thread: fetch wanted tiles with one parallel `curl` per batch.
 pub fn spawn_fetcher(cache: Arc<TileCache>, user_agent: &str) -> std::thread::JoinHandle<()> {
+    const BATCH: usize = 48;
     let ua = user_agent.to_string();
     std::thread::spawn(move || loop {
         let mut wanted = cache.take_wanted();
         wanted.reverse(); // newest requests first
         if wanted.is_empty() {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(30));
             continue;
         }
 
-        type Job = (Child, PathBuf, PathBuf, u32, u32, u32);
-        let mut batch: Vec<Job> = Vec::new();
-        let drain = |batch: &mut Vec<Job>| {
-            for (mut child, part, jpg, z, x, y) in batch.drain(..) {
-                let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-                if ok && std::fs::rename(&part, &jpg).is_ok() {
-                    let _ = cache.load_disk(z, x, y);
+        // Disk already satisfies some of these; don't hit the network for them.
+        let mut batch: Vec<(u32, u32, u32)> = Vec::new();
+        for key in wanted {
+            if !cache.load_disk(key.0, key.1, key.2) {
+                batch.push(key);
+            }
+        }
+        // Anything past the batch size goes back on the queue for a later round.
+        let rest = if batch.len() > BATCH { batch.split_off(BATCH) } else { Vec::new() };
+
+        if !batch.is_empty() {
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-sSL", "--fail", "--max-time", "20", "-A", ua.as_str(),
+                "--parallel", "--parallel-max", "16", "--parallel-immediate",
+            ]);
+            let mut parts = Vec::with_capacity(batch.len());
+            for &(z, x, y) in &batch {
+                let part = cache.path(z, x, y, "jpg.part");
+                if let Some(parent) = part.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                cmd.arg("-o")
+                    .arg(&part)
+                    .arg(tile_url(cache.template(), z, x, y));
+                parts.push(part);
+            }
+            // Some transfers may fail; each tile is judged by its output file.
+            let _ = cmd.status();
+
+            for (&(z, x, y), part) in batch.iter().zip(parts) {
+                let jpg = cache.path(z, x, y, "jpg");
+                let downloaded = std::fs::metadata(&part)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+                if downloaded && std::fs::rename(&part, &jpg).is_ok() {
+                    if !cache.load_disk(z, x, y) {
+                        let _ = std::fs::remove_file(&jpg);
+                    }
                 } else {
                     let _ = std::fs::remove_file(&part);
                 }
             }
-        };
+        }
 
-        for (z, x, y) in wanted {
-            if cache.load_disk(z, x, y) {
-                continue;
-            }
-            let part = cache.path(z, x, y, "jpg.part");
-            if let Some(parent) = part.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let jpg = cache.path(z, x, y, "jpg");
-            let url = tile_url(cache.template(), z, x, y);
-            let spawned = Command::new("curl")
-                .args(["-sSfL", "--max-time", "15", "-A", ua.as_str(), "-o"])
-                .arg(&part)
-                .arg(&url)
-                .spawn();
-            if let Ok(child) = spawned {
-                batch.push((child, part, jpg, z, x, y));
-            }
-            if batch.len() >= 4 {
-                drain(&mut batch);
+        if !rest.is_empty() {
+            let mut req = cache.requests.lock().unwrap();
+            // `rest` is newest-first; push back oldest-first to keep arrival order.
+            for key in rest.into_iter().rev() {
+                if req.pending.insert(key) {
+                    req.wanted.push(key);
+                }
             }
         }
-        drain(&mut batch);
     })
 }

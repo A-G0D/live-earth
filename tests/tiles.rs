@@ -51,3 +51,21 @@ fn tmp(name: &str) -> std::path::PathBuf {
     assert!(c2.load_disk(2, 1, 1), "decoded from disk");
     assert_eq!(c2.len(), 1);
 }
+
+#[test]
+fn prefetch_queues_ring_center_last_and_dedupes() {
+    let dir = std::env::temp_dir().join(format!("prefetch_test_{}", std::process::id()));
+    let c = gpui_hello::tiles::TileCache::new(dir.clone(), "http://x/{z}/{x}/{y}", 17, 64);
+    let (fx, fy) = gpui_hello::geo::tile_xy(37.8, -122.42, 17);
+    let center = (17, fx.floor() as u32, fy.floor() as u32);
+    c.prefetch(37.8, -122.42, 17, 1);
+    c.prefetch(37.8, -122.42, 17, 1);
+    let w = c.take_wanted();
+    assert_eq!(w.len(), 9, "{w:?}");
+    assert!(w.iter().all(|t| t.0 == 17 && t.1.abs_diff(center.1) <= 1 && t.2.abs_diff(center.2) <= 1));
+    // the fetcher serves the newest request first: the centre tile must be pushed last
+    assert_eq!(*w.last().unwrap(), center);
+    c.prefetch(37.8, -122.42, 18, 1);
+    assert!(c.take_wanted().is_empty(), "beyond max zoom");
+    let _ = std::fs::remove_dir_all(&dir);
+}

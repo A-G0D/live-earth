@@ -15,6 +15,7 @@ use gpui_hello::{
     geo::{lla_to_xyz, sun_dir},
     gestures,
     gestures::Gesture,
+    labels::{place, Label, LabelKind},
     live::{fetch_celestrak, merge, spawn_adsblol, spawn_opensky, Plane, SatSet},
     markers::{draw_markers, pick, Marker},
     render3d::Texture,
@@ -120,6 +121,8 @@ struct Viewer {
     buildings: Vec<Building>,
     /// Where and when the last building lookup was sent, for throttling requests.
     last_bldg_req: Option<(f64, f64, Instant)>,
+    /// Country and city labels, loaded once from assets/labels.
+    labels: Vec<Label>,
 }
 
 impl Viewer {
@@ -168,6 +171,13 @@ impl Viewer {
             ..Default::default()
         };
         scene.imagery = Some(tiles.clone());
+        // Labels: a missing file just means no labels of that kind.
+        let mut labels = std::fs::read_to_string("assets/labels/countries.geojson")
+            .map(|s| gpui_hello::labels::parse_countries(&s))
+            .unwrap_or_default();
+        if let Ok(s) = std::fs::read_to_string("assets/labels/places.geojson") {
+            labels.extend(gpui_hello::labels::parse_places(&s));
+        }
         let now = Instant::now();
         Self {
             nav: EarthNav::new(home_cam()),
@@ -214,6 +224,7 @@ impl Viewer {
             bldg_rx,
             buildings: Vec::new(),
             last_bldg_req: None,
+            labels,
         }
     }
 
@@ -419,6 +430,14 @@ impl Render for Viewer {
                     rh,
                 )
             } else {
+                // Warm the next two zoom levels around the view before the
+                // current level's own requests are queued by render_earth.
+                let mpp = self.nav.cam.alt_km * 1000.0 * 2.0
+                    * (self.nav.cam.fov_y_deg.to_radians() / 2.0).tan()
+                    / rh as f64;
+                let z = gpui_hello::tiles::zoom_for(mpp, self.nav.cam.lat, 19);
+                self.tiles.prefetch(lat, lon, (z + 1).min(19), 2);
+                self.tiles.prefetch(lat, lon, (z + 2).min(19), 1);
                 let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
                 if self.nav.cam.alt_km < 3.0 {
                     // Daylight mode has no night-side sun shading to borrow, so
@@ -659,6 +678,45 @@ impl Render for Viewer {
 
         if let Some(image) = self.image.clone() {
             root = root.child(img(image).size_full());
+        }
+        if self.street.is_none() {
+            let s = window.scale_factor() as f64;
+            for p in place(&self.labels, &self.nav.cam, w, h, 7.0 * s, 14.0 * s) {
+                let l = &self.labels[p.idx];
+                match l.kind {
+                    LabelKind::Country => {
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px((p.x / s - l.name.len() as f64 * 3.5) as f32))
+                                .top(px((p.y / s - 7.0) as f32))
+                                .text_xs()
+                                .text_color(rgb(0xf2e6c8))
+                                .child(l.name.to_uppercase()),
+                        );
+                    }
+                    LabelKind::City => {
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px((p.x / s - 2.5) as f32))
+                                .top(px((p.y / s - 2.5) as f32))
+                                .size(px(5.0))
+                                .rounded_full()
+                                .bg(rgb(0xffffff)),
+                        );
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px((p.x / s + 4.0) as f32))
+                                .top(px((p.y / s - 7.0) as f32))
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child(l.name.clone()),
+                        );
+                    }
+                }
+            }
         }
         root.child(overlay)
     }
