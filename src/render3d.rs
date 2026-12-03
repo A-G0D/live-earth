@@ -628,7 +628,9 @@ pub fn in_shadow(scene: &Scene, p: Vec3, light: &Light) -> bool {
 
 /// Blinn-Phong lighting at a surface point. `geo_normal` decides which side is
 /// lit and whether a light is occluded; `normal` supplies the diffuse/specular
-/// response (may be perturbed by a relief map).
+/// response (may be perturbed by a relief map). Diffuse uses McEwen's lunar
+/// blend of Lommel-Seeliger and Lambert, which removes the strong limb
+/// darkening Lambert would give the full moon.
 fn shade_surface(
     scene: &Scene,
     dir: Vec3,
@@ -649,11 +651,15 @@ fn shade_surface(
         // The geometric normal keeps the night side dark and shadow rays on the
         // true surface; the (possibly bumped) normal only shapes the response.
         if geo_normal.dot(toward) <= 0.0 { continue; }
-        let ndotl = normal.dot(toward);
-        if ndotl <= 0.0 { continue; }
+        let i = normal.dot(toward).max(0.0);
+        if i <= 0.0 { continue; }
         if light.casts_shadow && in_shadow(scene, p, light) { continue; }
+        let e = normal.dot(view).max(0.0);
+        let g = toward.dot(view).clamp(-1.0, 1.0).acos().to_degrees();
+        let w = (-g / 60.0).exp();
+        let diffuse = w * 2.0 * i / (i + e + 1e-6) + (1.0 - w) * i; // McEwen: L(g) weights Lommel-Seeliger
         let radiance = light.color * light.intensity;
-        color = color + mul3(albedo, radiance) * ndotl;
+        color = color + mul3(albedo, radiance) * diffuse;
         if specular {
             let half = (toward + view).normalize();
             let ndoth = normal.dot(half).max(0.0);
