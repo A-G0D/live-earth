@@ -79,6 +79,46 @@ fn build_mip(prev: &(usize, usize, Vec<f32>)) -> (usize, usize, Vec<f32>) {
     (nw, nh, out)
 }
 
+/// Build the mip pyramid for a linear-RGB level 0: the level itself followed by
+/// box-averaged halves (in linear space) down to a width of 2.
+fn build_mips(width: usize, height: usize, level0: Vec<f32>) -> Vec<(usize, usize, Vec<f32>)> {
+    let mut mips = Vec::with_capacity(8);
+    mips.push((width, height, level0));
+    loop {
+        let pw = mips.last().unwrap().0;
+        if pw <= 2 { break; }
+        let next = build_mip(mips.last().unwrap());
+        mips.push(next);
+    }
+    mips
+}
+
+/// Coarse relief map (16-bit heights). Placeholder: `normal` currently returns
+/// the sphere normal unchanged; a later change will sample the height field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeightMap {
+    pub width: usize,
+    pub height: usize,
+    pub h: Vec<u16>,
+}
+
+impl HeightMap {
+    pub fn new(width: usize, height: usize, h: Vec<u16>) -> HeightMap {
+        HeightMap { width, height, h }
+    }
+
+    /// Load a 16-bit height map image (not implemented yet).
+    pub fn load(_path: &std::path::Path) -> Result<HeightMap, String> {
+        Err("HeightMap::load is not implemented yet".to_string())
+    }
+
+    /// Perturb the sphere normal `dir` by the height gradient. Placeholder that
+    /// leaves the normal untouched.
+    pub fn normal(&self, dir: Vec3, _scale: f32, _lod: f32) -> Vec3 {
+        dir
+    }
+}
+
 /// Equirectangular sphere texture. `rgb` keeps the sRGB 8-bit level 0 exactly
 /// as supplied; `mips` holds linear-RGB levels, with level 0 first.
 pub struct Texture {
@@ -126,16 +166,15 @@ impl Texture {
             });
         }
 
-        let mut mips = Vec::with_capacity(8);
-        mips.push((width, height, level0));
-        loop {
-            let pw = mips.last().unwrap().0;
-            if pw <= 2 { break; }
-            let next = build_mip(mips.last().unwrap());
-            mips.push(next);
-        }
-
+        let mips = build_mips(width, height, level0);
         Texture { width, height, rgb, mips }
+    }
+
+    /// Build a texture from linear-RGB float level-0 pixels (HDR, unclamped).
+    /// `rgb` is left empty because there is no 8-bit source representation.
+    pub fn from_linear(width: usize, height: usize, linear: Vec<f32>) -> Texture {
+        let mips = build_mips(width, height, linear);
+        Texture { width, height, rgb: Vec::new(), mips }
     }
 
     /// Number of mip levels, including the full-resolution level 0.
@@ -179,12 +218,18 @@ impl Texture {
         lerp(top, bottom, ty)
     }
 
-    /// Load an image as an equirectangular texture, caching the decoded sRGB
-    /// bytes next to it as `<path>.raw`.
+    /// Load an image as an equirectangular texture, caching the decoded pixels
+    /// next to it as `<path>.raw`. OpenEXR files are kept as linear float RGB
+    /// (use `from_linear`); everything else is converted to sRGB bytes.
     pub fn load(path: &std::path::Path) -> Result<Texture, String> {
         let mut raw_os = path.as_os_str().to_os_string();
         raw_os.push(".raw");
         let raw_path = std::path::PathBuf::from(raw_os);
+        let is_exr = path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exr"))
+            .unwrap_or(false);
+
         if raw_path.exists() {
             if let Some(texture) = read_raw(&raw_path) {
                 return Ok(texture);
@@ -198,6 +243,15 @@ impl Texture {
         // The real moon map is 27360x13680, past the default 512 MB cap.
         reader.no_limits();
         let decoded = reader.decode().map_err(|e| e.to_string())?;
+
+        if is_exr {
+            let image = decoded.to_rgb32f();
+            let (width, height) = (image.width() as usize, image.height() as usize);
+            let linear = image.into_raw();
+            write_raw_linear(&raw_path, width, height, &linear)?;
+            return Ok(Texture::from_linear(width, height, linear));
+        }
+
         let image = decoded.to_rgb8();
         let (width, height) = (image.width() as usize, image.height() as usize);
         let rgb = image.into_raw();
@@ -206,21 +260,38 @@ impl Texture {
     }
 }
 
-/// Read a `<image>.raw` cache: magic, u32 LE width, u32 LE height, sRGB bytes.
+/// Read a `<image>.raw` cache: magic, u32 LE width, u32 LE height, then pixels.
+/// `MOONRGB1` holds sRGB bytes; `MOONRGF1` holds linear f32 RGB.
 fn read_raw(path: &std::path::Path) -> Option<Texture> {
     let data = std::fs::read(path).ok()?;
-    if data.len() < 16 || &data[0..8] != b"MOONRGB1" {
+    if data.len() < 16 {
         return None;
     }
     let width = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
     let height = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
-    let need = 16usize
-        .checked_add(width.checked_mul(height)?.checked_mul(3)?)?;
-    if data.len() < need {
-        return None;
+    let pixels = width.checked_mul(height)?.checked_mul(3)?;
+    match &data[0..8] {
+        b"MOONRGB1" => {
+            let need = 16usize.checked_add(pixels)?;
+            if data.len() < need {
+                return None;
+            }
+            Some(Texture::new(width, height, data[16..need].to_vec()))
+        }
+        b"MOONRGF1" => {
+            let need = 16usize.checked_add(pixels.checked_mul(4)?)?;
+            if data.len() < need {
+                return None;
+            }
+            let bytes = &data[16..need];
+            let mut linear = Vec::with_capacity(pixels);
+            for chunk in bytes.chunks_exact(4) {
+                linear.push(f32::from_le_bytes(chunk.try_into().ok()?));
+            }
+            Some(Texture::from_linear(width, height, linear))
+        }
+        _ => None,
     }
-    let rgb = data[16..need].to_vec();
-    Some(Texture::new(width, height, rgb))
 }
 
 fn write_raw(
@@ -236,6 +307,26 @@ fn write_raw(
     out.write_all(&(width as u32).to_le_bytes()).map_err(|e| e.to_string())?;
     out.write_all(&(height as u32).to_le_bytes()).map_err(|e| e.to_string())?;
     out.write_all(rgb).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+
+/// Write a `<image>.raw` linear-float cache: magic, u32 LE width, u32 LE height,
+/// then f32 LE linear-RGB data.
+fn write_raw_linear(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    linear: &[f32],
+) -> Result<(), String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut out = std::io::BufWriter::new(file);
+    out.write_all(b"MOONRGF1").map_err(|e| e.to_string())?;
+    out.write_all(&(width as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    out.write_all(&(height as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    for value in linear {
+        out.write_all(&value.to_le_bytes()).map_err(|e| e.to_string())?;
+    }
     out.flush().map_err(|e| e.to_string())
 }
 
@@ -304,6 +395,16 @@ pub struct Scene {
     pub sphere_specular: f32,
     /// Equirectangular albedo map for the sphere; overrides `sphere_color` when set.
     pub texture: Option<std::sync::Arc<Texture>>,
+    /// Rotation of the texture about the sphere's +y axis, in radians.
+    pub spin: f32,
+    /// Equirectangular star map sampled when a ray misses the sphere.
+    pub stars: Option<std::sync::Arc<Texture>>,
+    /// Multiplier applied to the sampled star map.
+    pub star_gain: f32,
+    /// Optional relief (bump) map for the sphere surface.
+    pub relief: Option<std::sync::Arc<HeightMap>>,
+    /// Strength of the relief displacement.
+    pub relief_scale: f32,
     pub ambient: Vec3,
     pub lights: Vec<Light>,
 }
@@ -319,6 +420,11 @@ impl Scene {
             sphere_color: Vec3::new(0.6, 0.6, 0.6),
             sphere_specular: 0.0,
             texture: None,
+            spin: 0.0,
+            stars: None,
+            star_gain: 1.0,
+            relief: None,
+            relief_scale: 1.0,
             ambient: Vec3::new(0.0, 0.0, 0.0),
             lights: vec![
                 Light {
@@ -451,7 +557,19 @@ fn shade_pixel_at(
 ) -> Vec3 {
     let (origin, dir) = cam.ray(u, v, aspect);
     let Some(t) = hit_sphere(origin, dir, scene.sphere_center, scene.sphere_radius) else {
-        return Vec3::new(0.0, 0.0, 0.0);
+        let Some(stars) = &scene.stars else {
+            return Vec3::new(0.0, 0.0, 0.0);
+        };
+        let lod = match pixel_height {
+            Some(height) if height > 0 && stars.width > 0 => {
+                let pixel_angle =
+                    2.0 * (cam.fov_y * 0.5).tan() / height as f32;
+                let texel_angle = 2.0 * std::f32::consts::PI / stars.width as f32;
+                (pixel_angle / texel_angle).log2()
+            }
+            _ => 0.0,
+        };
+        return stars.sample(dir, lod) * scene.star_gain;
     };
     let p = origin + dir * t;
     let normal = (p - scene.sphere_center).normalize();
@@ -469,7 +587,16 @@ fn shade_pixel_at(
                 }
                 _ => 0.0,
             };
-            texture.sample(normal, lod)
+            // Rotate the sphere-local normal by -spin about +y so the texture
+            // appears to turn with the surface.
+            let c = scene.spin.cos();
+            let s = scene.spin.sin();
+            let tex_dir = Vec3::new(
+                normal.x * c - normal.z * s,
+                normal.y,
+                normal.x * s + normal.z * c,
+            );
+            texture.sample(tex_dir, lod)
         }
         None => scene.sphere_color,
     };
