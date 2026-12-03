@@ -1,0 +1,53 @@
+use gpui_hello::earth::Imagery;
+use gpui_hello::tiles::*;
+
+fn solid(r: u8, g: u8, b: u8) -> Vec<u8> { [r, g, b].repeat(256 * 256) }
+fn tmp(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("gpui-hello-tiles-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+#[test] fn url_and_zoom() {
+    assert_eq!(tile_url("https://h/t/{z}/{y}/{x}", 5, 7, 9), "https://h/t/5/9/7");
+    assert_eq!(zoom_for(1.0, 0.0, 19), 18); // 156543.03/2^18 = 0.597 m/px <= 1.0
+    assert_eq!(zoom_for(0.01, 0.0, 19), 19); // clamped
+    assert_eq!(zoom_for(1e9, 0.0, 19), 0);
+    assert!(zoom_for(1.0, 60.0, 19) <= 17, "{}", zoom_for(1.0, 60.0, 19)); // tiles shrink by cos(lat)
+}
+#[test] fn parent_fallback_and_wanted_queue() {
+    let c = TileCache::new(tmp("fb"), "x/{z}/{y}/{x}", 19, 64);
+    c.insert(1, 0, 0, solid(255, 0, 0)); // NW quadrant
+    let p = c.sample(45.0, -90.0, 1.0).expect("parent tile covers it");
+    assert!(p[0] > 0.9 && p[1] < 0.1 && p[2] < 0.1, "{p:?}");
+    assert!(c.sample(-45.0, 90.0, 1.0).is_none(), "no ancestor loaded for SE");
+    let w = c.take_wanted();
+    let (x, y) = gpui_hello::geo::tile_xy(45.0, -90.0, 17);
+    assert!(w.contains(&(17, x as u32, y as u32)), "wanted should hold the z17 tile; got {} entries", w.len());
+    assert!(w.iter().all(|&(z, _, _)| z <= 19));
+}
+#[test] fn finer_tile_wins() {
+    let c = TileCache::new(tmp("fine"), "x", 19, 64);
+    c.insert(0, 0, 0, solid(0, 0, 255));
+    let (x, y) = gpui_hello::geo::tile_xy(10.0, 10.0, 3);
+    c.insert(3, x as u32, y as u32, solid(0, 255, 0));
+    let p = c.sample(10.0, 10.0, 50.0).unwrap();
+    assert!(p[1] > 0.9 && p[2] < 0.1, "{p:?}");
+}
+#[test] fn lru_bound() {
+    let c = TileCache::new(tmp("lru"), "x", 19, 4);
+    for i in 0..10 { c.insert(4, i, 0, solid(1, 2, 3)); }
+    assert!(c.len() <= 4, "{}", c.len());
+}
+#[test] fn disk_roundtrip() {
+    let dir = tmp("disk");
+    let mut jpg = Vec::new();
+    let im = image::RgbImage::from_pixel(256, 256, image::Rgb([200, 30, 30]));
+    image::DynamicImage::ImageRgb8(im).write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+    let c = TileCache::new(dir.clone(), "x", 19, 8);
+    c.store_bytes(2, 1, 1, &jpg).unwrap();
+    assert!(dir.join("2/1/1.jpg").exists());
+    let c2 = TileCache::new(dir, "x", 19, 8);
+    assert!(c2.load_disk(2, 1, 1), "decoded from disk");
+    assert_eq!(c2.len(), 1);
+}
