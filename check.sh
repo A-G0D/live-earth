@@ -3,6 +3,6 @@
 set -e
 cargo test --quiet
 cargo build --quiet
-for p in open_window 'impl Render' render3d::render RenderImage gestures::install Gesture::Magnify Gesture::Rotate Gesture::SmartMagnify on_scroll_wheel on_mouse_down on_mouse_move on_key_down drop_image smart_zoom; do
+for p in open_window 'impl Render' render_earth RenderImage gestures::install Gesture::Magnify Gesture::Rotate Gesture::SmartMagnify on_scroll_wheel on_mouse_down on_mouse_move on_key_down drop_image EarthNav spawn_fetcher daylight last_input Esri; do
   grep -q "$p" src/main.rs || { echo "main.rs missing: $p"; exit 1; }
 done
