@@ -72,3 +72,17 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
     assert!(f.intensity >= 2. && f.enabled);
     assert_eq!(s.ambient, Vec3::default());
 }
+#[test] fn no_self_shadow_acne() {
+    // a convex sphere never shadows a surface point that faces the light (terminator speckle bug)
+    let s = Scene::standard();
+    let mut seed = 1u32;
+    let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / (1u32 << 24) as f32 * 2. - 1. };
+    for light in &s.lights {
+        for _ in 0..20_000 {
+            let n = Vec3::new(rnd(), rnd(), rnd()).normalize();
+            let p = s.sphere_center + n * s.sphere_radius;
+            let toward = match light.kind { LightKind::Directional { dir } => -dir.normalize(), LightKind::Point { pos } => (pos - p).normalize() };
+            if n.dot(toward) > 0. { assert!(!in_shadow(&s, p, light), "acne at n={n:?} light={}", light.name); }
+        }
+    }
+}
