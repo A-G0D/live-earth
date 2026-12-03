@@ -1,6 +1,5 @@
 use std::path::Path;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -12,8 +11,11 @@ use gpui::{
 use gpui_hello::{
     earth::{render_earth, EarthCam, EarthScene},
     earthnav::EarthNav,
+    geo::lla_to_xyz,
     gestures,
     gestures::Gesture,
+    live::{fetch_celestrak, merge, spawn_adsblol, spawn_opensky, Plane, SatSet},
+    markers::{draw_markers, pick, Marker},
     render3d::Texture,
     tiles::{spawn_fetcher, TileCache},
 };
@@ -21,7 +23,7 @@ use gpui_hello::{
 const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 const HINTS: &str = "drag pan · scroll pan · cmd/ctrl+scroll or pinch zoom · rotate gesture · \
 shift+scroll tilt · alt+scroll rotate · right-drag rotate/tilt · double-click or smart zoom · \
-r reset · d daylight";
+r reset · d daylight · p planes · s satellites · click a marker to inspect";
 /// Asset ids sent over the loader channel.
 const BASE: u8 = 0;
 const NIGHT: u8 = 1;
@@ -69,6 +71,23 @@ struct Viewer {
     last_render: Instant,
     last_tiles_len: usize,
     frame_ms: f32,
+    planes: Vec<Plane>,
+    plane_rx: mpsc::Receiver<Vec<Plane>>,
+    sats: Option<SatSet>,
+    sat_rx: mpsc::Receiver<SatSet>,
+    adsb_center: Arc<Mutex<(f64, f64, bool)>>,
+    show_planes: bool,
+    show_sats: bool,
+    selected: Option<(bool, usize)>, // (is_sat, index)
+    last_markers: Vec<Marker>,
+    /// Parallel to `last_markers`: `(is_sat, index)` of the source object.
+    marker_src: Vec<(bool, usize)>,
+    /// Pixel size of the frame the markers were drawn into.
+    marker_px: (usize, usize),
+    /// Physical pixel size of the window at that render.
+    frame_px: (f64, f64),
+    down: Option<Point<Pixels>>,
+    dragged: bool,
 }
 
 impl Viewer {
@@ -85,6 +104,19 @@ impl Viewer {
             ];
             for (which, path) in assets {
                 let _ = tx.send((which, Texture::load(Path::new(path))));
+            }
+        });
+
+        let (plane_tx, plane_rx) = mpsc::channel();
+        let adsb_center = Arc::new(Mutex::new((0.0, 0.0, false)));
+        spawn_opensky(plane_tx.clone());
+        spawn_adsblol(adsb_center.clone(), plane_tx);
+
+        let (sat_tx, sat_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all("assets/celestrak");
+            if let Ok(csv) = fetch_celestrak(Path::new("assets/celestrak/active.csv")) {
+                let _ = sat_tx.send(SatSet::from_csv(&csv));
             }
         });
 
@@ -113,7 +145,84 @@ impl Viewer {
             last_render: now,
             last_tiles_len: 0,
             frame_ms: 0.0,
+            planes: Vec::new(),
+            plane_rx,
+            sats: None,
+            sat_rx,
+            adsb_center,
+            show_planes: true,
+            show_sats: true,
+            selected: None,
+            last_markers: Vec::new(),
+            marker_src: Vec::new(),
+            marker_px: (1, 1),
+            frame_px: (1.0, 1.0),
+            down: None,
+            dragged: false,
         }
+    }
+
+    /// One-line description of the selected object, if it still exists.
+    fn selection_text(&self) -> Option<String> {
+        let (is_sat, i) = self.selected?;
+        if is_sat {
+            let name = self.sats.as_ref()?.names().get(i)?.clone();
+            let p = self
+                .last_markers
+                .iter()
+                .zip(&self.marker_src)
+                .find(|(_, s)| **s == (true, i))
+                .map(|(m, _)| m.pos)?;
+            Some(format!(
+                "selected sat: {name}  alt {:.0} km",
+                p.length() - 6371.0
+            ))
+        } else {
+            let p = self.planes.get(i)?;
+            Some(format!(
+                "selected plane: {} ({})  alt {:.0} m  {:.0} km/h  hdg {:.0}°",
+                p.callsign,
+                p.icao,
+                p.alt_m,
+                p.speed_mps * 3.6,
+                p.heading_deg
+            ))
+        }
+    }
+
+    /// Build the marker list from satellites and planes, and draw it into `buf`.
+    fn draw_traffic(&mut self, buf: &mut [u8], w: usize, h: usize, now: f64) {
+        self.last_markers.clear();
+        self.marker_src.clear();
+        if self.show_sats {
+            if let Some(s) = &self.sats {
+                for (i, (name, pos)) in s.names().iter().zip(s.positions(now)).enumerate() {
+                    let iss = name.contains("ISS (ZARYA)");
+                    self.last_markers.push(Marker {
+                        pos,
+                        color: if iss { [255, 255, 255] } else { [120, 220, 255] },
+                        size: if iss { 4.0 } else { 1.5 },
+                        heading_deg: None,
+                    });
+                    self.marker_src.push((true, i));
+                }
+            }
+        }
+        if self.show_planes {
+            for (i, p) in self.planes.iter().enumerate() {
+                let (lat, lon, alt_m) = p.at(now);
+                let alt_km = alt_m / 1000.0;
+                self.last_markers.push(Marker {
+                    pos: lla_to_xyz(lat, lon, alt_km),
+                    color: if p.on_ground { [160, 160, 160] } else { [255, 200, 40] },
+                    size: if alt_km > 3000.0 { 2.5 } else { 5.0 },
+                    heading_deg: Some(p.heading_deg),
+                });
+                self.marker_src.push((false, i));
+            }
+        }
+        draw_markers(buf, w, h, &self.nav.cam, &self.last_markers);
+        self.marker_px = (w, h);
     }
 
     fn input(&mut self) {
@@ -163,7 +272,10 @@ impl Render for Viewer {
             }
             self.scene.unix_time = unix_now();
             let t0 = Instant::now();
-            let buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
+            let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
+            let now = self.scene.unix_time;
+            self.draw_traffic(&mut buf, rw, rh, now);
+            self.frame_px = (w as f64, h as f64);
             self.frame_ms = t0.elapsed().as_secs_f32() * 1e3;
             self.image = to_render_image(&buf, rw, rh);
             self.rendered_half = half;
@@ -193,12 +305,29 @@ impl Render for Viewer {
             ))
             .child(format!("tiles {} cached", self.tiles.len()))
             .child(format!(
-                "d: daylight {}",
-                if self.scene.daylight { "on" } else { "off" }
+                "planes {} (OpenSky/adsb.lol)",
+                self.planes.len()
+            ))
+            .child(format!(
+                "satellites {} (CelesTrak)",
+                self.sats.as_ref().map_or(0, |s| s.len())
+            ))
+            .child(format!(
+                "d: daylight {} · p: planes {} · s: satellites {}",
+                if self.scene.daylight { "on" } else { "off" },
+                if self.show_planes { "on" } else { "off" },
+                if self.show_sats { "on" } else { "off" }
             ))
             .child(format!("{:.1} ms/frame", self.frame_ms))
-            .child(HINTS)
-            .child("Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA Blue/Black Marble");
+            .child(HINTS);
+
+        let mut overlay = overlay;
+        if let Some(sel) = self.selection_text() {
+            overlay = overlay.child(sel);
+        }
+        let overlay = overlay.child(
+            "Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA Blue/Black Marble · OpenSky Network · adsb.lol (ODbL) · CelesTrak",
+        );
 
         let mut root = div()
             .relative()
@@ -233,6 +362,8 @@ impl Render for Viewer {
                             this.nav.zoom(0.5);
                         } else {
                             this.drag = Some((event.position, false));
+                            this.down = Some(event.position);
+                            this.dragged = false;
                         }
                         this.input();
                         cx.notify();
@@ -251,11 +382,24 @@ impl Render for Viewer {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this: &mut Self, _: &MouseUpEvent, _window: &mut Window, cx| {
-                    this.drag = None;
-                    this.input();
-                    cx.notify();
-                }),
+                cx.listener(
+                    |this: &mut Self, event: &MouseUpEvent, window: &mut Window, cx| {
+                        let click = this.down.take();
+                        let dragged = this.dragged;
+                        this.dragged = false;
+                        this.drag = None;
+                        if click.is_some() && !dragged {
+                            let s = f64::from(window.scale_factor());
+                            let (mw, mh) = this.marker_px;
+                            let x = f64::from(event.position.x) * s * mw as f64 / this.frame_px.0;
+                            let y = f64::from(event.position.y) * s * mh as f64 / this.frame_px.1;
+                            this.selected = pick(&this.nav.cam, mw, mh, &this.last_markers, x, y)
+                                .and_then(|i| this.marker_src.get(i).copied());
+                        }
+                        this.input();
+                        cx.notify();
+                    },
+                ),
             )
             .on_mouse_up(
                 MouseButton::Right,
@@ -268,6 +412,14 @@ impl Render for Viewer {
             .on_mouse_move(
                 cx.listener(
                     |this: &mut Self, event: &MouseMoveEvent, window: &mut Window, cx| {
+                        if let Some(d) = this.down {
+                            let s = f64::from(window.scale_factor());
+                            let dx = f64::from((event.position - d).x) * s;
+                            let dy = f64::from((event.position - d).y) * s;
+                            if dx * dx + dy * dy > 9.0 {
+                                this.dragged = true;
+                            }
+                        }
                         if let Some((last, right)) = this.drag {
                             if event.pressed_button.is_some() {
                                 let s = f64::from(window.scale_factor());
@@ -293,6 +445,8 @@ impl Render for Viewer {
                     match event.keystroke.key.as_str() {
                         "r" => this.nav.reset(),
                         "d" => this.scene.daylight = !this.scene.daylight,
+                        "p" => this.show_planes = !this.show_planes,
+                        "s" => this.show_sats = !this.show_sats,
                         _ => return,
                     }
                     this.input();
@@ -375,6 +529,20 @@ fn main() {
                                             view.install_asset(which, result);
                                             got = true;
                                         }
+                                        // Live traffic: merge aircraft, adopt satellites,
+                                        // and keep the ADSB.lol polling centre current.
+                                        let now_unix = unix_now();
+                                        while let Ok(v) = view.plane_rx.try_recv() {
+                                            merge(&mut view.planes, v, now_unix);
+                                            got = true;
+                                        }
+                                        while let Ok(s) = view.sat_rx.try_recv() {
+                                            view.sats = Some(s);
+                                            got = true;
+                                        }
+                                        let cam = &view.nav.cam;
+                                        *view.adsb_center.lock().unwrap() =
+                                            (cam.lat, cam.lon, cam.alt_km < 1500.0);
                                         if got {
                                             view.dirty = true;
                                             cx.notify();
