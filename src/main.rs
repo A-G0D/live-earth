@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, size, App, Application, Bounds, Context, FocusHandle,
+    div, img, prelude::*, px, rgb, size, App, Application, Bounds, Context, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, RenderImage, ScrollWheelEvent, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
@@ -59,7 +59,7 @@ impl Render for Viewer {
             .left(px(8.))
             .px(px(8.))
             .py(px(6.))
-            .bg(rgba(0x000000a6))
+            .max_w(px(420.))
             .text_color(rgb(0xffffff))
             .text_sm()
             .flex()

@@ -188,6 +188,14 @@ pub fn in_shadow(scene: &Scene, p: Vec3, light: &Light) -> bool {
     let oc = p - scene.sphere_center;
     let b = oc.dot(toward);
     let c = oc.dot(oc) - scene.sphere_radius * scene.sphere_radius;
+    // A point on (or inside) the surface is not shadowed by this convex sphere:
+    // its own lit side is never occluded by itself. Without this, float noise puts
+    // t_exit just above EPS near the terminator and speckles the lit surface.
+    // Only points facing the light are treated as self-hits (Blinn-Phong already
+    // zeroes N.L <= 0, and a back-facing surface point is still occluded).
+    if c <= 1e-4 * scene.sphere_radius * scene.sphere_radius && oc.dot(toward) > 0.0 {
+        return false;
+    }
     let disc = b * b - c;
     if disc <= 0.0 { return false; }
     let root = disc.sqrt();
