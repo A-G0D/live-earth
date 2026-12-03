@@ -444,6 +444,7 @@ impl Render for Viewer {
                 let z = gpui_hello::tiles::zoom_for(mpp, self.nav.cam.lat, 19);
                 self.tiles.prefetch(lat, lon, (z + 1).min(19), 2);
                 self.tiles.prefetch(lat, lon, (z + 2).min(19), 1);
+                self.scene.lod_h = h;
                 let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
                 if self.nav.cam.alt_km < 3.0 {
                     // Daylight mode has no night-side sun shading to borrow, so

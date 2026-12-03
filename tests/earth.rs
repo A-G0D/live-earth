@@ -163,3 +163,20 @@ impl Imagery for Grey {
     assert!(lum3(dark) < 30, "black ground lit by blurred lights: {dark:?}");
     assert!(lum3(bright) > 90 && bright[0] > bright[2], "lit streets warm and visible: {bright:?}");
 }
+
+#[test] fn half_res_frame_keeps_full_res_imagery_detail() {
+    // Imagery that records the finest m_per_px it was asked for.
+    struct Probe(std::sync::Mutex<f64>);
+    impl gpui_hello::earth::Imagery for Probe {
+        fn sample(&self, _: f64, _: f64, m: f64) -> Option<[f32; 3]> { let mut g = self.0.lock().unwrap(); *g = g.min(m); Some([0.5; 3]) }
+    }
+    let run = |rh: usize, lod_h: usize| {
+        let p = Arc::new(Probe(std::sync::Mutex::new(f64::INFINITY)));
+        let scene = EarthScene { imagery: Some(p.clone()), lod_h, ..EarthScene::default() };
+        render_earth(&scene, &cam(37.77, -122.42, 2.0), rh * 3 / 2, rh);
+        let m = *p.0.lock().unwrap(); m
+    };
+    let full = run(200, 0);
+    let half = run(100, 200);
+    assert!((half / full - 1.0).abs() < 0.05, "full {full} half {half}");
+}

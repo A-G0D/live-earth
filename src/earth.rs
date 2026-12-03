@@ -137,6 +137,8 @@ pub struct EarthScene {
     /// Light the whole globe as if the sun were overhead, ignoring the real sun.
     pub daylight: bool,
     pub star_gain: f32,
+    /// Frame height that picks imagery detail (0 = the buffer's own); keeps half-res drag frames at full-res LOD.
+    pub lod_h: usize,
 }
 
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
@@ -176,7 +178,8 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             let n = p.normalize();
             let (lat, lon) = xyz_to_ll(p);
             let cosd = d.dot(n).abs().max(0.05);
-            let m_per_px = t * (2.0 * view.tan_half / h as f64) * 1000.0 / cosd;
+            let lod_h = if scene.lod_h > 0 { scene.lod_h } else { h };
+            let m_per_px = t * (2.0 * view.tan_half / lod_h as f64) * 1000.0 / cosd;
 
             let tex_lod = |tex: &Texture| {
                 let m_per_texel = std::f64::consts::TAU * 6_371_000.0 / tex.width as f64;
