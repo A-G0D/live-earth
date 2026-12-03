@@ -130,6 +130,10 @@ pub struct EarthScene {
     pub base: Option<Arc<Texture>>,
     pub stars: Option<Arc<Texture>>,
     pub imagery: Option<Arc<dyn Imagery>>,
+    /// City-lights map (equirectangular linear RGB), shown on the night side.
+    pub night: Option<Arc<Texture>>,
+    /// Light the whole globe as if the sun were overhead, ignoring the real sun.
+    pub daylight: bool,
     pub star_gain: f32,
 }
 
@@ -165,26 +169,41 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             let cosd = d.dot(n).abs().max(0.05);
             let m_per_px = t * (2.0 * view.tan_half / h as f64) * 1000.0 / cosd;
 
+            let tex_lod = |tex: &Texture| {
+                let m_per_texel = std::f64::consts::TAU * 6_371_000.0 / tex.width as f64;
+                (m_per_px / m_per_texel).log2().max(0.0) as f32
+            };
             let albedo = scene
                 .imagery
                 .as_ref()
                 .and_then(|img| img.sample(lat, lon, m_per_px))
                 .or_else(|| {
                     let base = scene.base.as_ref()?;
-                    let m_per_texel = std::f64::consts::TAU * 6_371_000.0 / base.width as f64;
-                    let lod = (m_per_px / m_per_texel).log2().max(0.0) as f32;
-                    let c = base.sample(to_vec3(n), lod);
+                    let c = base.sample(to_vec3(n), tex_lod(base));
                     Some([c.x, c.y, c.z])
                 })
                 .unwrap_or([0.05, 0.12, 0.3]);
 
             let ns = n.dot(sun);
-            let day = smoothstep(-0.05, 0.1, ns);
-            let lit = 0.02 + 0.98 * day * ns.max(0.0).powf(0.8) + 0.15 * day;
+            let day = if scene.daylight { 1.0 } else { smoothstep(-0.05, 0.1, ns) };
+            let lit = if scene.daylight {
+                1.0
+            } else {
+                0.02 + 0.98 * day * ns.max(0.0).powf(0.8) + 0.15 * day
+            };
             let haze = 0.15 * t / (t + 2000.0) * day;
             for i in 0..3 {
                 let c = albedo[i] as f64 * lit;
                 col[i] = c * (1.0 - haze) + SKY[i] * haze;
+            }
+            if !scene.daylight {
+                if let Some(night) = &scene.night {
+                    let c = night.sample(to_vec3(n), tex_lod(night));
+                    let gain = 1.5 * (1.0 - day) * (1.0 - day);
+                    for i in 0..3 {
+                        col[i] += [c.x, c.y, c.z][i] as f64 * gain;
+                    }
+                }
             }
         }
         None => {
@@ -194,7 +213,11 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
                 let alt = q.length() - EARTH_RADIUS_KM;
                 if alt < 80.0 {
                     let k = 1.0 - alt.max(0.0) / 80.0;
-                    let day = smoothstep(-0.05, 0.1, q.normalize().dot(sun));
+                    let day = if scene.daylight {
+                        1.0
+                    } else {
+                        smoothstep(-0.05, 0.1, q.normalize().dot(sun))
+                    };
                     let g = 0.8 * k * k * day;
                     for i in 0..3 {
                         col[i] = SKY[i] * g;

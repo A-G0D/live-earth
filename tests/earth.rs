@@ -66,3 +66,30 @@ impl Imagery for Red {
     let mid = { let mut s = v.clone(); s.sort_by(|a, b| a.partial_cmp(b).unwrap()); s[0] };
     assert!(mid > 0.9 && mid < 3.9, "min footprint {mid}");
 }
+
+fn solid_tex(r: u8, g: u8, b: u8) -> Arc<gpui_hello::render3d::Texture> {
+    Arc::new(gpui_hello::render3d::Texture::new(64, 32, [r, g, b].repeat(64 * 32)))
+}
+#[test] fn night_lights_show_on_dark_side_only() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let scene = EarthScene { unix_time: t, night: Some(solid_tex(230, 180, 90)), ..EarthScene::default() };
+    let n = render_earth(&scene, &cam(-slat, slon + 180., 20000.), W, H);
+    let p = px(&n, W / 2, H / 2);
+    assert!(p[0] > 60 && p[0] > p[1] && p[1] > p[2], "night lights warm and visible: {p:?}");
+    let plain = EarthScene { unix_time: t, ..EarthScene::default() };
+    let d1 = render_earth(&scene, &cam(slat, slon, 20000.), W, H);
+    let d0 = render_earth(&plain, &cam(slat, slon, 20000.), W, H);
+    let (a, b) = (px(&d1, W / 2, H / 2), px(&d0, W / 2, H / 2));
+    for i in 0..3 { assert!((a[i] as i32 - b[i] as i32).abs() <= 3, "no lights at noon: {a:?} vs {b:?}"); }
+}
+#[test] fn daylight_mode_lights_everything() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let c = cam(-slat, slon + 180., 20000.);
+    let red = Arc::new(Red(Mutex::new(vec![])));
+    let real = EarthScene { unix_time: t, imagery: Some(red.clone()), ..EarthScene::default() };
+    let day = EarthScene { daylight: true, ..real.clone() };
+    let (a, b) = (px(&render_earth(&real, &c, W, H), W / 2, H / 2), px(&render_earth(&day, &c, W, H), W / 2, H / 2));
+    assert!(b[0] > 150 && b[0] as u32 > 4 * a[0] as u32 + 10, "daylight {b:?} vs real {a:?}");
+}

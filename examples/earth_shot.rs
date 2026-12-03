@@ -13,7 +13,9 @@ fn main() {
     std::fs::create_dir_all("target/tmp").unwrap();
     let t = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1796280629.0);
     let base = Texture::load(Path::new("assets/earth/bmng_dec_21600.jpg")).map(Arc::new).ok();
+    let night = Texture::load(Path::new("assets/earth/blackmarble_2016_13500.jpg")).map(Arc::new).ok();
     let stars = Texture::load(Path::new("assets/stars/starmap_2020_16k.exr")).map(Arc::new).ok();
+    let daylight = std::env::var("EARTH_DAYLIGHT").map(|v| v == "1").unwrap_or(false);
     let tiles = Arc::new(TileCache::new("assets/tiles/esri".into(), ESRI, 19, 4096));
     let (w, h) = (1200, 900);
     let views = [
@@ -23,7 +25,7 @@ fn main() {
         ("tilt", EarthCam { lat: 37.76, lon: -122.42, alt_km: 3., heading_deg: 20., tilt_deg: 65., fov_y_deg: 50. }),
     ];
     for (name, cam) in views {
-        let scene = EarthScene { unix_time: t, base: base.clone(), stars: stars.clone(), imagery: Some(tiles.clone()), star_gain: 1.0 };
+        let scene = EarthScene { unix_time: t, base: base.clone(), night: night.clone(), daylight, stars: stars.clone(), imagery: Some(tiles.clone()), star_gain: 1.0 };
         // fetch the tiles this view asks for (a few rounds, newest zoom first)
         for _ in 0..8 {
             let _ = render_earth(&scene, &cam, w, h);
