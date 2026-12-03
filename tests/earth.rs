@@ -1,0 +1,68 @@
+use gpui_hello::earth::*;
+use gpui_hello::geo::*;
+use std::sync::{Arc, Mutex};
+
+const W: usize = 160;
+const H: usize = 120;
+fn cam(lat: f64, lon: f64, alt: f64) -> EarthCam {
+    EarthCam { lat, lon, alt_km: alt, heading_deg: 0., tilt_deg: 0., fov_y_deg: 60. }
+}
+fn px(buf: &[u8], x: usize, y: usize) -> [u8; 3] { let i = (y * W + x) * 4; [buf[i + 2], buf[i + 1], buf[i]] } // BGRA
+
+#[test] fn street_level_center_ray_is_cm_exact() {
+    let c = cam(37.7749, -122.4194, 0.2);
+    let d = c.ray(W as f64 / 2., H as f64 / 2., W, H);
+    let t = ray_sphere(c.eye(), d, EARTH_RADIUS_KM).expect("hits ground");
+    assert!((t - 0.2).abs() < 1e-6, "{t}");
+    let (lat, lon) = xyz_to_ll(c.eye() + d * t);
+    assert!((lat - 37.7749).abs() < 1e-7 && (lon + 122.4194).abs() < 1e-7, "{lat} {lon}");
+}
+#[test] fn heading_zero_is_north_up() {
+    let c = cam(10., 20., 1.0);
+    let (x, y) = c.project(lla_to_xyz(10., 20., 0.), W, H).expect("target visible");
+    assert!((x - W as f64 / 2.).abs() < 0.5 && (y - H as f64 / 2.).abs() < 0.5, "{x} {y}");
+    let (_, yn) = c.project(lla_to_xyz(10.001, 20., 0.), W, H).unwrap();
+    assert!(yn < H as f64 / 2. - 1., "north must be up: {yn}");
+    let (xe, _) = c.project(lla_to_xyz(10., 20.001, 0.), W, H).unwrap();
+    assert!(xe > W as f64 / 2. + 1., "east must be right: {xe}");
+    let c2 = EarthCam { heading_deg: 90., ..c };
+    let (_, ye) = c2.project(lla_to_xyz(10., 20.001, 0.), W, H).unwrap();
+    assert!(ye < H as f64 / 2. - 1., "heading 90 puts east up: {ye}");
+}
+#[test] fn far_side_is_occluded() {
+    let c = cam(0., 0., 20000.);
+    assert!(c.project(lla_to_xyz(0., 180., 0.), W, H).is_none());
+    assert!(c.project(lla_to_xyz(0., 0., 400.), W, H).is_some()); // a satellite overhead
+}
+#[test] fn day_brighter_than_night_and_space_dark() {
+    let t = 1782043200.; // 2026-06-21 12:00 UTC
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let scene = EarthScene { unix_time: t, ..EarthScene::default() };
+    let day = render_earth(&scene, &cam(slat, slon, 20000.), W, H);
+    let night = render_earth(&scene, &cam(-slat, slon + 180., 20000.), W, H);
+    let lum = |p: [u8; 3]| p.iter().map(|&v| v as u32).sum::<u32>();
+    assert_eq!(day.len(), W * H * 4);
+    let (d, n) = (lum(px(&day, W / 2, H / 2)), lum(px(&night, W / 2, H / 2)));
+    assert!(d > 5 * n.max(1), "day {d} night {n}");
+    assert!(lum(px(&day, 0, 0)) < 30, "corner should be space: {:?}", px(&day, 0, 0));
+}
+struct Red(Mutex<Vec<f64>>);
+impl Imagery for Red {
+    fn sample(&self, _lat: f64, _lon: f64, m_per_px: f64) -> Option<[f32; 3]> {
+        self.0.lock().unwrap().push(m_per_px);
+        Some([1., 0., 0.])
+    }
+}
+#[test] fn imagery_is_used_with_pixel_footprint() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let red = Arc::new(Red(Mutex::new(vec![])));
+    let scene = EarthScene { unix_time: t, imagery: Some(red.clone()), ..EarthScene::default() };
+    let img = render_earth(&scene, &cam(slat, slon, 0.2), W, H);
+    let p = px(&img, W / 2, H / 2);
+    assert!(p[0] as u32 > 2 * p[1] as u32 + 20, "{p:?}");
+    // 0.2 km * 2 tan(30deg) / 120 px = ~1.92 m per pixel at the center
+    let v = red.0.lock().unwrap();
+    let mid = { let mut s = v.clone(); s.sort_by(|a, b| a.partial_cmp(b).unwrap()); s[0] };
+    assert!(mid > 0.9 && mid < 3.9, "min footprint {mid}");
+}
