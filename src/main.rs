@@ -17,6 +17,7 @@ use gpui_hello::{
     live::{fetch_celestrak, merge, spawn_adsblol, spawn_opensky, Plane, SatSet},
     markers::{draw_markers, pick, Marker},
     render3d::Texture,
+    streetview::{pano_to_enter, render_pano, spawn_pano_fetcher, Pano, PanoImage},
     tiles::{spawn_fetcher, TileCache},
 };
 
@@ -38,6 +39,16 @@ fn home_cam() -> EarthCam {
         tilt_deg: 0.0,
         fov_y_deg: 40.0,
     }
+}
+
+/// Great-circle distance in metres, used to throttle pano lookups.
+fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const R: f64 = 6_371_000.0;
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = p2 - p1;
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * R * a.sqrt().asin()
 }
 
 /// Swap BGRA rows from `render_earth` into RGBA and wrap them for gpui.
@@ -87,6 +98,20 @@ struct Viewer {
     frame_px: (f64, f64),
     down: Option<Point<Pixels>>,
     dragged: bool,
+    /// Requests to the background Panoramax fetcher: `(lat, lon)` to look up.
+    pano_req: mpsc::Sender<(f64, f64)>,
+    pano_rx: mpsc::Receiver<(Vec<Pano>, Option<(Pano, PanoImage)>)>,
+    /// Panoramas near the last requested point.
+    panos: Vec<Pano>,
+    /// The nearest 360° pano and its decoded image, waiting to be entered.
+    pending: Option<(Pano, PanoImage)>,
+    /// Where and when the last lookup was sent, for throttling requests.
+    last_pano_req: Option<(f64, f64, Instant)>,
+    /// The street view currently being rendered, if any.
+    street: Option<(Pano, PanoImage)>,
+    sv_heading: f64,
+    sv_pitch: f64,
+    sv_fov: f64,
 }
 
 impl Viewer {
@@ -110,6 +135,11 @@ impl Viewer {
         let adsb_center = Arc::new(Mutex::new((0.0, 0.0, false)));
         spawn_opensky(plane_tx.clone());
         spawn_adsblol(adsb_center.clone(), plane_tx);
+
+        // Street view: one worker turns requested points into nearby panoramas.
+        let (pano_req, pano_req_rx) = mpsc::channel();
+        let (pano_tx, pano_rx) = mpsc::channel();
+        spawn_pano_fetcher(pano_req_rx, pano_tx);
 
         let (sat_tx, sat_rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -158,7 +188,33 @@ impl Viewer {
             frame_px: (1.0, 1.0),
             down: None,
             dragged: false,
+            pano_req,
+            pano_rx,
+            panos: Vec::new(),
+            pending: None,
+            last_pano_req: None,
+            street: None,
+            sv_heading: 0.0,
+            sv_pitch: 0.0,
+            sv_fov: 75.0,
         }
+    }
+
+    /// Zoom the street view by `factor`, leaving it when the view widens too far.
+    fn sv_zoom(&mut self, factor: f64) {
+        if self.street.is_none() {
+            return;
+        }
+        let fov = self.sv_fov * factor;
+        if fov > 100.0 {
+            // Scrolled out past the widest useful view: drop back to the globe.
+            // keep the pano pending so zooming straight back down re-enters it
+            self.pending = self.street.take();
+            self.nav.cam.alt_km = 0.15;
+        } else {
+            self.sv_fov = fov.clamp(30.0, 100.0);
+        }
+        self.input();
     }
 
     /// One-line description of the selected object, if it still exists.
@@ -261,6 +317,45 @@ impl Render for Viewer {
         let w = ((f32::from(viewport.width) * scale).round() as usize).max(1);
         let h = ((f32::from(viewport.height) * scale).round() as usize).max(1);
 
+        // Panorama lookups land from the background fetcher here.
+        while let Ok((panos, pending)) = self.pano_rx.try_recv() {
+            self.panos = panos;
+            self.pending = pending;
+            self.dirty = true;
+        }
+
+        let alt_km = self.nav.cam.alt_km;
+        let (lat, lon) = (self.nav.cam.lat, self.nav.cam.lon);
+        if self.street.is_none() {
+            // Below 0.5 km, ask the fetcher for panoramas nearby. Re-ask at most every
+            // 3 s and only after moving 30 m; the worker builds `search_url(lat, lon, ..)`.
+            if alt_km < 0.5 {
+                let due = match self.last_pano_req {
+                    None => true,
+                    Some((plat, plon, at)) => {
+                        at.elapsed() > Duration::from_secs(3)
+                            && distance_m(plat, plon, lat, lon) > 30.0
+                    }
+                };
+                if due {
+                    let _ = self.pano_req.send((lat, lon));
+                    self.last_pano_req = Some((lat, lon, Instant::now()));
+                }
+            }
+            // Enter the pending pano once the camera zooms down onto it.
+            let matched = pano_to_enter(&self.panos, alt_km, lat, lon)
+                .is_some_and(|p| self.pending.as_ref().is_some_and(|(pp, _)| pp.id == p.id));
+            if matched {
+                if let Some((pano, img)) = self.pending.take() {
+                    self.sv_heading = self.nav.cam.heading_deg;
+                    self.sv_pitch = 0.0;
+                    self.sv_fov = 75.0;
+                    self.street = Some((pano, img));
+                    self.dirty = true;
+                }
+            }
+        }
+
         if self.dirty || self.last_size != (w, h) {
             // While the user is actively dragging, render at half resolution
             // and let the <img> element scale it up.
@@ -273,9 +368,25 @@ impl Render for Viewer {
             }
             self.scene.unix_time = unix_now();
             let t0 = Instant::now();
-            let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
-            let now = self.scene.unix_time;
-            self.draw_traffic(&mut buf, rw, rh, now);
+            let buf = if self.street.is_some() {
+                // Entered a Panoramax pano: draw the equirect panorama instead of
+                // the globe, at the same frame size, and skip the traffic markers.
+                let (pano, img) = self.street.as_ref().unwrap();
+                render_pano(
+                    img,
+                    pano.azimuth_deg,
+                    self.sv_heading,
+                    self.sv_pitch,
+                    self.sv_fov,
+                    rw,
+                    rh,
+                )
+            } else {
+                let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
+                let now = self.scene.unix_time;
+                self.draw_traffic(&mut buf, rw, rh, now);
+                buf
+            };
             self.frame_px = (w as f64, h as f64);
             self.frame_ms = t0.elapsed().as_secs_f32() * 1e3;
             self.image = to_render_image(&buf, rw, rh);
@@ -323,6 +434,12 @@ impl Render for Viewer {
             .child(HINTS);
 
         let mut overlay = overlay;
+        if let Some((pano, _)) = &self.street {
+            overlay = overlay.child(format!(
+                "Street view · Panoramax (CC-BY-SA) · {} · scroll out or Esc to exit",
+                pano.datetime
+            ));
+        }
         if let Some(sel) = self.selection_text() {
             overlay = overlay.child(sel);
         }
@@ -341,6 +458,12 @@ impl Render for Viewer {
                     let d = event.delta.pixel_delta(px(16.));
                     let s = f64::from(window.scale_factor());
                     let m = event.modifiers;
+                    if this.street.is_some() {
+                        // Scrolling out widens the view until it pops back to the globe.
+                        this.sv_zoom((-f64::from(d.y) * 0.01).exp());
+                        cx.notify();
+                        return;
+                    }
                     if m.platform || m.control {
                         this.nav.zoom((-f64::from(d.y) * 0.01).exp());
                     } else if m.shift {
@@ -359,7 +482,9 @@ impl Render for Viewer {
                 MouseButton::Left,
                 cx.listener(
                     |this: &mut Self, event: &MouseDownEvent, _window: &mut Window, cx| {
-                        if event.click_count == 2 {
+                        if this.street.is_some() {
+                            this.drag = Some((event.position, false));
+                        } else if event.click_count == 2 {
                             this.nav.zoom(0.5);
                         } else {
                             this.drag = Some((event.position, false));
@@ -389,7 +514,7 @@ impl Render for Viewer {
                         let dragged = this.dragged;
                         this.dragged = false;
                         this.drag = None;
-                        if click.is_some() && !dragged {
+                        if click.is_some() && !dragged && this.street.is_none() {
                             let s = f64::from(window.scale_factor());
                             let (mw, mh) = this.marker_px;
                             let x = f64::from(event.position.x) * s * mw as f64 / this.frame_px.0;
@@ -426,7 +551,13 @@ impl Render for Viewer {
                                 let s = f64::from(window.scale_factor());
                                 let dx = f64::from((event.position - last).x) * s;
                                 let dy = f64::from((event.position - last).y) * s;
-                                if right {
+                                if this.street.is_some() {
+                                    // Look around the panorama: drag right turns left,
+                                    // drag down looks up (matching globe drag direction).
+                                    this.sv_heading -= dx * 0.2;
+                                    this.sv_pitch =
+                                        (this.sv_pitch + dy * 0.2).clamp(-85.0, 85.0);
+                                } else if right {
                                     this.nav.rotate(dx * 0.3);
                                     this.nav.tilt(dy * 0.3);
                                 } else {
@@ -443,6 +574,16 @@ impl Render for Viewer {
             )
             .on_key_down(
                 cx.listener(|this: &mut Self, event: &KeyDownEvent, _window: &mut Window, cx| {
+                    if this.street.is_some() {
+                        if event.keystroke.key == "escape" {
+                            // Leave the panorama: back to the globe just above ground.
+                            this.pending = this.street.take();
+                            this.nav.cam.alt_km = 0.15;
+                            this.input();
+                            cx.notify();
+                        }
+                        return;
+                    }
                     match event.keystroke.key.as_str() {
                         "r" => this.nav.reset(),
                         "d" => this.scene.daylight = !this.scene.daylight,
@@ -516,7 +657,11 @@ fn main() {
                                         while let Ok(gesture) = rx.try_recv() {
                                             match gesture {
                                                 Gesture::Magnify(m) => {
-                                                    view.nav.zoom(1.0 / (1.0 + f64::from(m)))
+                                                    if view.street.is_some() {
+                                                        view.sv_zoom(1.0 / (1.0 + f64::from(m)));
+                                                    } else {
+                                                        view.nav.zoom(1.0 / (1.0 + f64::from(m)))
+                                                    }
                                                 }
                                                 Gesture::Rotate(deg) => {
                                                     view.nav.rotate(-f64::from(deg))
