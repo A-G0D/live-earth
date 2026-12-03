@@ -118,3 +118,40 @@ mod draw {
         draw_buildings(&mut buf, 64, 64, &cam(37.8, -122.4, 0.1, 0.0), &b, SUN);
     }
 }
+
+mod fetch {
+    use gpui_hello::buildings::{cell_bbox, cell_of, spawn_building_fetcher};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn cells_are_0_005_deg_floor() {
+        assert_eq!(cell_of(37.8032, -122.4182), (7560, -24484));
+        let (a, b, c, d) = cell_bbox(7560, -24484);
+        for (x, y) in [(a, 37.8), (b, -122.42), (c, 37.805), (d, -122.415)] {
+            assert!((x - y).abs() < 1e-9, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn serves_3x3_cells_from_disk_cache_deduped() {
+        let dir = std::env::temp_dir().join(format!("bldg_cache_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fix = include_str!("data/osm_buildings.json");
+        for di in -1..=1 {
+            for dj in -1..=1 {
+                let (i, j) = (7560 + di, -24484 + dj);
+                // fixture in two cells: the same ids must come back once
+                let body = if (di, dj) == (0, 0) || (di, dj) == (1, 0) { fix } else { r#"{"elements":[]}"# };
+                std::fs::write(dir.join(format!("{i}_{j}.json")), body).unwrap();
+            }
+        }
+        let (req_tx, req_rx) = channel();
+        let (tx, rx) = channel();
+        spawn_building_fetcher(req_rx, tx, dir.clone());
+        req_tx.send((37.8032, -122.4182)).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("no reply from cache");
+        assert_eq!(got.len(), 61);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

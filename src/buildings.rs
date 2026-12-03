@@ -123,6 +123,107 @@ pub fn map_url(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> String {
     )
 }
 
+/// The 0.005-degree cell containing a point (cell size is about 555 m by 440 m
+/// at mid latitudes).
+pub fn cell_of(lat: f64, lon: f64) -> (i64, i64) {
+    ((lat / 0.005).floor() as i64, (lon / 0.005).floor() as i64)
+}
+
+/// Bounding box `(lat0, lon0, lat1, lon1)` of a cell.
+pub fn cell_bbox(i: i64, j: i64) -> (f64, f64, f64, f64) {
+    (
+        i as f64 * 0.005,
+        j as f64 * 0.005,
+        (i + 1) as f64 * 0.005,
+        (j + 1) as f64 * 0.005,
+    )
+}
+
+/// Fetches the 3x3 cell neighborhood around each requested point on a background
+/// thread and replies with the deduplicated buildings it finds. Cells are cached
+/// on disk under `cache_dir` and in memory for the lifetime of the thread.
+pub fn spawn_building_fetcher(
+    req: std::sync::mpsc::Receiver<(f64, f64)>,
+    tx: std::sync::mpsc::Sender<Vec<Building>>,
+    cache_dir: std::path::PathBuf,
+) {
+    std::thread::spawn(move || {
+        let mut cells: HashMap<(i64, i64), Vec<Building>> = HashMap::new();
+        loop {
+            // Block for the next request, then take only the newest queued point.
+            let mut point = match req.recv() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            loop {
+                match req.try_recv() {
+                    Ok(p) => point = p,
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+
+            let (ci, cj) = cell_of(point.0, point.1);
+            let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            let mut all = Vec::new();
+
+            for di in -1..=1i64 {
+                for dj in -1..=1i64 {
+                    let key = (ci + di, cj + dj);
+                    if !cells.contains_key(&key) {
+                        let path = cache_dir.join(format!("{}_{}.json", key.0, key.1));
+                        let body = match std::fs::read_to_string(&path) {
+                            Ok(b) => Some(b),
+                            Err(_) => {
+                                let (lat0, lon0, lat1, lon1) = cell_bbox(key.0, key.1);
+                                let output = std::process::Command::new("curl")
+                                    .arg("-sSf")
+                                    .arg("--max-time")
+                                    .arg("60")
+                                    .arg("-A")
+                                    .arg("gpui-hello-earth/0.1")
+                                    .arg(map_url(lat0, lon0, lat1, lon1))
+                                    .output();
+                                // OSM API usage policy: at most one request per second.
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                                match output {
+                                    Ok(out) if out.status.success() => {
+                                        let b = String::from_utf8_lossy(&out.stdout).into_owned();
+                                        if parse_osm(&b).is_ok() {
+                                            let _ = std::fs::create_dir_all(&cache_dir);
+                                            let _ = std::fs::write(&path, &b);
+                                            Some(b)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        // Cache failures as empty so a cell is only tried once.
+                        let parsed = body
+                            .and_then(|b| parse_osm(&b).ok())
+                            .unwrap_or_default();
+                        cells.insert(key, parsed);
+                    }
+                    if let Some(v) = cells.get(&key) {
+                        for b in v {
+                            if seen.insert(b.id) {
+                                all.push(b.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if tx.send(all).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// Camera basis matching `earth::View`, used to project building geometry.
 struct CamView {
     eye: DVec3,
