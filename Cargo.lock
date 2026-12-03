@@ -2168,7 +2168,10 @@ dependencies = [
 name = "gpui-hello"
 version = "0.1.0"
 dependencies = [
+ "block",
  "gpui",
+ "image",
+ "objc",
 ]
 
 [[package]]

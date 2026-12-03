@@ -1,0 +1,65 @@
+use gpui_hello::render3d::*;
+const A: f32 = 1.5;
+fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
+
+#[test] fn vec_math() {
+    let a = Vec3::new(1., 0., 0.); let b = Vec3::new(0., 1., 0.);
+    assert_eq!(a.cross(b), Vec3::new(0., 0., 1.));
+    assert_eq!(a.dot(b), 0.);
+    assert!((Vec3::new(3., 4., 0.).normalize().length() - 1.).abs() < 1e-5);
+}
+#[test] fn camera_eye_and_basis() {
+    let mut c = Camera::default_view();
+    assert!(((c.eye() - c.target).length() - c.distance).abs() < 1e-4);
+    c.yaw = 0.; c.pitch = 0.; c.roll = 0.; c.target = Vec3::default();
+    let e = c.eye(); assert!((e - Vec3::new(0., 0., c.distance)).length() < 1e-4);
+    let (f, r, u) = c.basis();
+    assert!((f - Vec3::new(0., 0., -1.)).length() < 1e-4);
+    assert!((r - Vec3::new(1., 0., 0.)).length() < 1e-4);
+    assert!((u - Vec3::new(0., 1., 0.)).length() < 1e-4);
+    c.roll = std::f32::consts::FRAC_PI_2;
+    let (_, r2, _) = c.basis();
+    assert!(r2.dot(Vec3::new(1., 0., 0.)).abs() < 1e-3, "roll 90deg must rotate right off the x axis");
+}
+#[test] fn ray_center_is_forward() {
+    let c = Camera::default_view();
+    let (o, d) = c.ray(0., 0., A);
+    assert!((o - c.eye()).length() < 1e-4);
+    assert!((d - c.basis().0).length() < 1e-4);
+}
+#[test] fn standard_view_hits() {
+    let s = Scene::standard(); let c = Camera::default_view();
+    assert_eq!(s.lights.len(), 4);
+    assert_eq!(hit(&s, &c, 0., 0., A), Hit::Sphere);
+    assert_eq!(hit(&s, &c, 0., 0.99, A), Hit::Sky);
+    assert_eq!(hit(&s, &c, 0., -0.99, A), Hit::Ground);
+}
+#[test] fn lights_matter() {
+    let mut s = Scene::standard(); let c = Camera::default_view();
+    let on = lum(shade_pixel(&s, &c, 0., 0., A));
+    for l in &mut s.lights { l.enabled = false; }
+    let off = lum(shade_pixel(&s, &c, 0., 0., A));
+    assert!(on > off * 1.5 && off >= 0., "on {on} off {off}");
+}
+#[test] fn shadows() {
+    let s = Scene::standard();
+    let down = Light { name: "t", kind: LightKind::Directional { dir: Vec3::new(0., -1., 0.) }, color: Vec3::new(1., 1., 1.), intensity: 1., enabled: true, casts_shadow: true };
+    assert!(in_shadow(&s, Vec3::new(0., -1., 0.), &down));
+    assert!(!in_shadow(&s, Vec3::new(5., -1., 0.), &down));
+    let pt = Light { kind: LightKind::Point { pos: Vec3::new(0., 3., 0.) }, ..down.clone() };
+    assert!(in_shadow(&s, Vec3::new(0., -1., 0.), &pt));
+    // light between point and sphere: not shadowed
+    let near = Light { kind: LightKind::Point { pos: Vec3::new(4., -0.5, 0.) }, ..down };
+    assert!(!in_shadow(&s, Vec3::new(5., -1., 0.), &near));
+}
+#[test] fn render_buffer_and_snapshot() {
+    let (w, h) = (480, 320);
+    let px = render(&Scene::standard(), &Camera::default_view(), w, h);
+    assert_eq!(px.len(), w * h * 4);
+    assert!(px.chunks(4).all(|p| p[3] == 255));
+    let center = &px[((h / 2) * w + w / 2) * 4..][..4];
+    let top = &px[(w / 2) * 4..][..4];
+    assert_ne!(center[..3], top[..3]);
+    let mut rgba = px.clone(); for p in rgba.chunks_mut(4) { p.swap(0, 2); }
+    image::RgbaImage::from_raw(w as u32, h as u32, rgba).unwrap().save(concat!(env!("CARGO_TARGET_TMPDIR"), "/sphere.png")).unwrap();
+}
