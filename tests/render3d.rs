@@ -29,17 +29,18 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
 }
 #[test] fn standard_view_hits() {
     let s = Scene::standard(); let c = Camera::default_view();
-    assert_eq!(s.lights.len(), 4);
+    assert_eq!(s.lights.len(), 5);
     assert_eq!(hit(&s, &c, 0., 0., A), Hit::Sphere);
     assert_eq!(hit(&s, &c, 0., 0.99, A), Hit::Sky);
-    assert_eq!(hit(&s, &c, 0., -0.99, A), Hit::Ground);
+    assert_eq!(hit(&s, &c, 0., -0.99, A), Hit::Sky, "no floor");
+    assert_eq!(shade_pixel(&s, &c, 0., -0.99, A), Vec3::default(), "background is black");
 }
 #[test] fn lights_matter() {
     let mut s = Scene::standard(); let c = Camera::default_view();
     let on = lum(shade_pixel(&s, &c, 0., 0., A));
     for l in &mut s.lights { l.enabled = false; }
     let off = lum(shade_pixel(&s, &c, 0., 0., A));
-    assert!(on > off * 1.5 && off >= 0., "on {on} off {off}");
+    assert!(on > 0.05 && off == 0., "zero environmental light: on {on} off {off}");
 }
 #[test] fn shadows() {
     let s = Scene::standard();
@@ -62,4 +63,12 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
     assert_ne!(center[..3], top[..3]);
     let mut rgba = px.clone(); for p in rgba.chunks_mut(4) { p.swap(0, 2); }
     image::RgbaImage::from_raw(w as u32, h as u32, rgba).unwrap().save(concat!(env!("CARGO_TARGET_TMPDIR"), "/sphere.png")).unwrap();
+}
+#[test] fn far_bright_point_light() {
+    let s = Scene::standard();
+    let f = &s.lights[4];
+    assert_eq!(f.name, "Far");
+    match f.kind { LightKind::Point { pos } => assert!(pos.length() > 50.), _ => panic!("Far must be a point light") }
+    assert!(f.intensity >= 2. && f.enabled);
+    assert_eq!(s.ambient, Vec3::default());
 }
