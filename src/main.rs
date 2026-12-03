@@ -45,11 +45,10 @@ fn to_render_image(buf: &[u8], w: usize, h: usize) -> Option<Arc<RenderImage>> {
     if w == 0 || h == 0 || buf.len() < w * h * 4 {
         return None;
     }
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for p in buf.chunks_exact(4) {
-        rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
-    }
-    let frame = image::Frame::new(image::RgbaImage::from_raw(w as u32, h as u32, rgba)?);
+    // gpui's RenderImage holds BGRA (its own loader swaps RGBA->BGRA), and render_earth
+    // already writes BGRA: pass it through. Swapping here turned the ocean orange.
+    let bgra = buf[..w * h * 4].to_vec();
+    let frame = image::Frame::new(image::RgbaImage::from_raw(w as u32, h as u32, bgra)?);
     Some(Arc::new(RenderImage::new(vec![frame])))
 }
 
@@ -193,6 +192,8 @@ impl Viewer {
     /// Build the marker list from satellites and planes, and draw it into `buf`.
     fn draw_traffic(&mut self, buf: &mut [u8], w: usize, h: usize, now: f64) {
         self.last_markers.clear();
+        // marker size in px grows only when the camera is close: dots from orbit, icons near the ground
+        let near = (1.0 - (self.nav.cam.alt_km / 2000.0).min(1.0)) as f32;
         self.marker_src.clear();
         if self.show_sats {
             if let Some(s) = &self.sats {
@@ -201,7 +202,7 @@ impl Viewer {
                     self.last_markers.push(Marker {
                         pos,
                         color: if iss { [255, 255, 255] } else { [120, 220, 255] },
-                        size: if iss { 4.0 } else { 1.5 },
+                        size: if iss { 2.0 } else { 0.6 },
                         heading_deg: None,
                     });
                     self.marker_src.push((true, i));
@@ -215,7 +216,7 @@ impl Viewer {
                 self.last_markers.push(Marker {
                     pos: lla_to_xyz(lat, lon, alt_km),
                     color: if p.on_ground { [160, 160, 160] } else { [255, 200, 40] },
-                    size: if alt_km > 3000.0 { 2.5 } else { 5.0 },
+                    size: 0.9 + 3.0 * near,
                     heading_deg: Some(p.heading_deg),
                 });
                 self.marker_src.push((false, i));

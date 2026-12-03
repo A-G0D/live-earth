@@ -198,7 +198,9 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             } else {
                 0.02 + 0.98 * day * ns.max(0.0).powf(0.8) + 0.15 * day
             };
-            let haze = 0.15 * t / (t + 2000.0) * day;
+            // atmosphere: thin at the disc centre, thick toward the limb (long slant path); a flat
+            // distance term washed the whole globe out
+            let haze = 0.45 * (1.0 - cosd).powi(3) * day;
             for i in 0..3 {
                 let c = albedo[i] as f64 * lit;
                 col[i] = c * (1.0 - haze) + SKY[i] * haze;

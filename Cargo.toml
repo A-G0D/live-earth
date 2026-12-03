@@ -15,3 +15,7 @@ block = "0.1"
 # CPU raytracer must be fast in dev builds too
 [profile.dev.package.gpui-hello]
 opt-level = 3
+
+# image/exr decode of the 21600 px base map takes minutes unoptimised
+[profile.dev.package."*"]
+opt-level = 3
