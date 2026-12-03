@@ -12,7 +12,7 @@ fn main() {
     s.star_gain = *a.first().unwrap_or(&1.0);
     s.relief_scale = *a.get(1).unwrap_or(&1.0);
     println!("load {:.1}s", t.elapsed().as_secs_f32());
-    for (name, yaw, pitch, dist) in [("full", -0.64, 0.37, 4.5), ("half", 0.93, 0.2, 4.5), ("close", 1.3, 0.2, 1.4)] {
+    for (name, yaw, pitch, dist) in [("full", -0.64, 0.37, 4.5), ("half", 0.93, 0.2, 4.5), ("close", 0.75, 0.25, 1.35)] {
         let mut c = Camera::default_view();
         c.yaw = yaw; c.pitch = pitch; c.distance = dist;
         let (w, h) = (1200, 900);

@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, prelude::*, px, rgb, size, App, Application, Bounds, Context, FocusHandle,
@@ -19,17 +19,33 @@ struct Viewer {
     drag: Option<(Point<Pixels>, bool)>, // (last position, panning)
     focus: FocusHandle,
     texture_rx: mpsc::Receiver<Result<render3d::Texture, String>>,
+    relief_rx: mpsc::Receiver<Result<render3d::HeightMap, String>>,
+    stars_rx: mpsc::Receiver<Result<render3d::Texture, String>>,
     texture_status: String,
+    relief_status: String,
+    stars_status: String,
+    spinning: bool,
+    last_tick: Instant,
 }
 
 impl Viewer {
     fn new(cx: &mut Context<Self>) -> Self {
         let (tx, texture_rx) = mpsc::channel();
+        let (relief_tx, relief_rx) = mpsc::channel();
+        let (stars_tx, stars_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = render3d::Texture::load(std::path::Path::new(
                 "assets/lroc_color_poles.tif",
             ));
             let _ = tx.send(result);
+            let result = render3d::HeightMap::load(std::path::Path::new(
+                "assets/ldem/ldem_64_uint.tif",
+            ));
+            let _ = relief_tx.send(result);
+            let result = render3d::Texture::load(std::path::Path::new(
+                "assets/stars/starmap_2020_16k.exr",
+            ));
+            let _ = stars_tx.send(result);
         });
         Self {
             nav: Nav::new(render3d::Camera::default_view()),
@@ -40,7 +56,13 @@ impl Viewer {
             drag: None,
             focus: cx.focus_handle(),
             texture_rx,
+            relief_rx,
+            stars_rx,
             texture_status: "moon texture: loading…".to_string(),
+            relief_status: "relief: loading…".to_string(),
+            stars_status: "stars: loading…".to_string(),
+            spinning: true,
+            last_tick: Instant::now(),
         }
     }
 }
@@ -85,6 +107,12 @@ impl Render for Viewer {
             ));
         }
         overlay = overlay.child(self.texture_status.clone());
+        overlay = overlay.child(self.relief_status.clone());
+        overlay = overlay.child(self.stars_status.clone());
+        overlay = overlay.child(format!(
+            "space: spin {}",
+            if self.spinning { "on" } else { "off" }
+        ));
         overlay = overlay.child(
             "scroll orbit · shift+scroll pan · cmd+scroll or pinch zoom · rotate gesture roll · \
              2-finger double-tap smart zoom · drag orbit · right/alt-drag pan · double-click or R reset",
@@ -185,6 +213,7 @@ impl Render for Viewer {
                             }
                         }
                         "r" => this.nav.reset(),
+                        "space" => this.spinning = !this.spinning,
                         _ => handled = false,
                     }
                     if handled {
@@ -230,6 +259,15 @@ fn main() {
                                 let mut got = false;
                                 let alive = this
                                     .update(cx, |view, cx| {
+                                        let now = Instant::now();
+                                        let dt = now.duration_since(view.last_tick).as_secs_f32();
+                                        view.last_tick = now;
+                                        if view.spinning {
+                                            view.scene.spin = (view.scene.spin
+                                                + dt * 0.15)
+                                                .rem_euclid(2.0 * std::f32::consts::PI);
+                                            got = true;
+                                        }
                                         while let Ok(gesture) = rx.try_recv() {
                                             match gesture {
                                                 Gesture::Magnify(m) => view.nav.zoom(1.0 + m),
@@ -253,6 +291,40 @@ fn main() {
                                                 Err(e) => {
                                                     view.texture_status =
                                                         format!("moon texture: {e}");
+                                                }
+                                            }
+                                            got = true;
+                                        }
+                                        while let Ok(result) = view.relief_rx.try_recv() {
+                                            match result {
+                                                Ok(relief) => {
+                                                    view.relief_status = format!(
+                                                        "relief: {}x{}",
+                                                        relief.width, relief.height
+                                                    );
+                                                    view.scene.relief =
+                                                        Some(Arc::new(relief));
+                                                }
+                                                Err(e) => {
+                                                    view.relief_status =
+                                                        format!("relief: {e}");
+                                                }
+                                            }
+                                            got = true;
+                                        }
+                                        while let Ok(result) = view.stars_rx.try_recv() {
+                                            match result {
+                                                Ok(stars) => {
+                                                    view.stars_status = format!(
+                                                        "stars: {}x{}",
+                                                        stars.width, stars.height
+                                                    );
+                                                    view.scene.stars =
+                                                        Some(Arc::new(stars));
+                                                }
+                                                Err(e) => {
+                                                    view.stars_status =
+                                                        format!("stars: {e}");
                                                 }
                                             }
                                             got = true;
