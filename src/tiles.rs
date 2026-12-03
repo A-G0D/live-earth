@@ -1,10 +1,12 @@
 //! Slippy-map tile cache: URL templates, zoom selection, an LRU cache with
 //! parent-tile fallback, and a background curl fetcher.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::earth::Imagery;
@@ -33,15 +35,22 @@ pub fn zoom_for(m_per_px: f64, lat_deg: f64, max_zoom: u32) -> u32 {
 
 struct Entry {
     rgb: Vec<u8>,
-    stamp: u64,
+    stamp: AtomicU64,
 }
 
+/// Tiles not yet cached, drained by the fetcher. This is the only mutable
+/// state `sample` needs on a miss, so it stays behind its own mutex.
 #[derive(Default)]
-struct Inner {
-    tiles: HashMap<(u32, u32, u32), Entry>,
+struct Requests {
     wanted: Vec<(u32, u32, u32)>,
     pending: HashSet<(u32, u32, u32)>,
-    stamp: u64,
+}
+
+thread_local! {
+    /// The last tile this thread found missing. Repeated misses for the same
+    /// key skip the `requests` lock (at most one lock per tile per thread
+    /// until another miss replaces it).
+    static LAST_MISS: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
 }
 
 /// Thread-safe LRU cache of 256x256 RGB tiles, keyed by `(z, x, y)`.
@@ -50,7 +59,9 @@ pub struct TileCache {
     template: String,
     max_zoom: u32,
     max_tiles: usize,
-    inner: Mutex<Inner>,
+    tiles: RwLock<HashMap<(u32, u32, u32), Arc<Entry>>>,
+    requests: Mutex<Requests>,
+    stamp: AtomicU64,
 }
 
 impl TileCache {
@@ -60,7 +71,9 @@ impl TileCache {
             template: template.to_string(),
             max_zoom,
             max_tiles,
-            inner: Mutex::new(Inner::default()),
+            tiles: RwLock::new(HashMap::new()),
+            requests: Mutex::new(Requests::default()),
+            stamp: AtomicU64::new(0),
         }
     }
 
@@ -74,21 +87,19 @@ impl TileCache {
     /// Store a 256x256 RGB8 tile, bumping its LRU stamp and evicting if needed.
     pub fn insert(&self, z: u32, x: u32, y: u32, mut rgb: Vec<u8>) {
         rgb.resize(TILE_BYTES, 0);
-        let mut st = self.inner.lock().unwrap();
-        st.stamp += 1;
-        let stamp = st.stamp;
-        st.tiles.insert((z, x, y), Entry { rgb, stamp });
-        while st.tiles.len() > self.max_tiles {
+        let stamp = self.stamp.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut tiles = self.tiles.write().unwrap();
+        tiles.insert((z, x, y), Arc::new(Entry { rgb, stamp: AtomicU64::new(stamp) }));
+        while tiles.len() > self.max_tiles {
             // Coarse levels are the fallback for everything else; keep them.
-            let victim = st
-                .tiles
+            let victim = tiles
                 .iter()
                 .filter(|(k, _)| k.0 > 2)
-                .min_by_key(|(_, e)| e.stamp)
+                .min_by_key(|(_, e)| e.stamp.load(Ordering::Relaxed))
                 .map(|(k, _)| *k);
             match victim {
                 Some(k) => {
-                    st.tiles.remove(&k);
+                    tiles.remove(&k);
                 }
                 None => break,
             }
@@ -96,17 +107,29 @@ impl TileCache {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().tiles.len()
+        self.tiles.read().unwrap().len()
     }
 
     /// Drain tiles requested by `sample` that were not yet cached.
     pub fn take_wanted(&self) -> Vec<(u32, u32, u32)> {
-        let mut st = self.inner.lock().unwrap();
-        let out = std::mem::take(&mut st.wanted);
+        let mut req = self.requests.lock().unwrap();
+        let out = std::mem::take(&mut req.wanted);
         for t in &out {
-            st.pending.remove(t);
+            req.pending.remove(t);
         }
         out
+    }
+
+    /// Queue `key` for the fetcher unless this thread just did so.
+    fn request_missing(&self, key: (u32, u32, u32)) {
+        if LAST_MISS.with(|last| last.get() == Some(key)) {
+            return;
+        }
+        LAST_MISS.with(|last| last.set(Some(key)));
+        let mut req = self.requests.lock().unwrap();
+        if req.pending.len() < PENDING_CAP && req.pending.insert(key) {
+            req.wanted.push(key);
+        }
     }
 
     fn decode(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -168,12 +191,11 @@ impl Imagery for TileCache {
             (fy.floor() as i64).clamp(0, n - 1) as u32,
         );
 
-        let mut st = self.inner.lock().unwrap();
-        if !st.tiles.contains_key(&(z, want.0, want.1))
-            && st.pending.len() < PENDING_CAP
-            && st.pending.insert((z, want.0, want.1))
-        {
-            st.wanted.push((z, want.0, want.1));
+        // One read lock for the whole lookup. Only a miss touches `requests`.
+        let tiles = self.tiles.read().unwrap();
+        let key = (z, want.0, want.1);
+        if !tiles.contains_key(&key) {
+            self.request_missing(key);
         }
 
         // Walk up to the finest loaded ancestor of the requested tile.
@@ -184,13 +206,13 @@ impl Imagery for TileCache {
             let tx = (gx.floor() as i64).clamp(0, m - 1) as u32;
             let ty = (gy.floor() as i64).clamp(0, m - 1) as u32;
             let key = (zz, tx, ty);
-            if !st.tiles.contains_key(&key) {
+            let Some(entry) = tiles.get(&key) else {
                 continue;
-            }
-            st.stamp += 1;
-            let stamp = st.stamp;
-            let entry = st.tiles.get_mut(&key).unwrap();
-            entry.stamp = stamp;
+            };
+
+            // LRU touch via a cheap relaxed store; no lock needed.
+            let stamp = self.stamp.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.stamp.store(stamp, Ordering::Relaxed);
 
             // Bilinear sample in pixel-center coordinates.
             let px = ((gx - tx as f64) * S as f64 - 0.5).clamp(0.0, 255.0);
