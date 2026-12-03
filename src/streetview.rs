@@ -113,6 +113,20 @@ pub fn nearest_360(p: &[Pano], lat: f64, lon: f64) -> Option<&Pano> {
         })
 }
 
+/// The panorama worth automatically entering: the nearest 360° pano, but only
+/// when `alt_km` is at street level (≤ 0.1 km) and it is within 50 m.
+pub fn pano_to_enter(p: &[Pano], alt_km: f64, lat: f64, lon: f64) -> Option<&Pano> {
+    if !(alt_km <= 0.1) {
+        return None;
+    }
+    let pano = nearest_360(p, lat, lon)?;
+    if haversine_m(lat, lon, pano.lat, pano.lon) <= 50.0 {
+        Some(pano)
+    } else {
+        None
+    }
+}
+
 /// Panoramax STAC search URL with a bbox of `radius_m` around the point.
 pub fn search_url(lat: f64, lon: f64, radius_m: f64) -> String {
     let dlat = radius_m / 111_320.0;
@@ -267,4 +281,52 @@ pub fn render_pano(
     });
 
     out
+}
+
+/// Run `curl -sSf --max-time 30 <url>` and return its stdout on success.
+fn curl_stdout(url: &str) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("curl")
+        .arg("-sSf")
+        .arg("--max-time")
+        .arg("30")
+        .arg(url)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// Worker thread that turns the newest requested `(lat, lon)` into a list of
+/// nearby panoramas plus, when one exists, the nearest 360° pano and its image.
+///
+/// Requests arriving while a fetch is in flight are coalesced: only the most
+/// recent point is looked up. Errors are reported as an empty/partial result
+/// with `None` rather than by panicking, so the caller can simply retry later.
+pub fn spawn_pano_fetcher(
+    req: std::sync::mpsc::Receiver<(f64, f64)>,
+    tx: std::sync::mpsc::Sender<(Vec<Pano>, Option<(Pano, PanoImage)>)>,
+) {
+    std::thread::spawn(move || {
+        while let Ok(mut point) = req.recv() {
+            while let Ok(newest) = req.try_recv() {
+                point = newest;
+            }
+            let (lat, lon) = point;
+
+            let panos = curl_stdout(&search_url(lat, lon, 60.0))
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|body| parse_search(&body).ok())
+                .unwrap_or_default();
+
+            let panorama = nearest_360(&panos, lat, lon).and_then(|pano| {
+                let bytes = curl_stdout(&pano.sd_url)?;
+                let image = PanoImage::decode(&bytes).ok()?;
+                Some((pano.clone(), image))
+            });
+
+            if tx.send((panos, panorama)).is_err() {
+                // Receiver gone: nobody left to serve.
+                break;
+            }
+        }
+    });
 }

@@ -73,3 +73,14 @@ fn render_pano_orientation() {
     assert_eq!(centre(&render_pano(&img, 0.0, 90.0, 85.0, 60.0, 64, 48), 64, 48), [0, 255, 0]);
     assert!(b.chunks(4).all(|p| p[3] == 255));
 }
+
+#[test]
+fn enter_only_when_low_and_close() {
+    use gpui_hello::streetview::pano_to_enter;
+    let p = fixture();
+    // 82d26db2 sits at 37.8030633,-122.4181715; ~11 m north of it
+    let (lat, lon) = (37.8031633, -122.4181715);
+    assert!(pano_to_enter(&p, 0.05, lat, lon).is_some());
+    assert!(pano_to_enter(&p, 0.5, lat, lon).is_none(), "too high");
+    assert!(pano_to_enter(&p, 0.05, lat + 0.001, lon).is_none(), "~110 m away");
+}
