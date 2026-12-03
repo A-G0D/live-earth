@@ -54,3 +54,67 @@ fn map_url_bbox_is_lon_lat_order() {
 fn bad_json_is_err() {
     assert!(parse_osm("<html>504</html>").is_err());
 }
+
+mod draw {
+    use gpui_hello::buildings::{draw_buildings, parse_osm, Building};
+    use gpui_hello::earth::EarthCam;
+    use gpui_hello::geo::DVec3;
+
+    const FIX: &str = include_str!("data/osm_buildings.json");
+    const SUN: DVec3 = DVec3 { x: 0.3, y: 0.8, z: 0.52 };
+
+    fn cam(lat: f64, lon: f64, alt_km: f64, tilt: f64) -> EarthCam {
+        EarthCam { lat, lon, alt_km, heading_deg: 0.0, tilt_deg: tilt, fov_y_deg: 60.0 }
+    }
+    fn changed(b: &[u8]) -> usize {
+        b.chunks(4).filter(|p| p != &[0, 0, 0, 0]).count()
+    }
+    fn square(id: u64, lat: f64, lon: f64, d: f64, h: f64) -> Building {
+        Building { id, footprint: vec![(lat, lon), (lat, lon + d), (lat + d, lon + d), (lat + d, lon), (lat, lon)], height_m: h, min_height_m: 0.0 }
+    }
+
+    #[test]
+    fn top_down_over_block_draws_opaque_pixels() {
+        let b = parse_osm(FIX).unwrap();
+        let (w, h) = (320, 240);
+        let mut buf = vec![0u8; w * h * 4];
+        draw_buildings(&mut buf, w, h, &cam(37.8032, -122.4182, 0.3, 0.0), &b, SUN);
+        let n = changed(&buf);
+        assert!(n > w * h / 20, "only {n} px drawn");
+        assert!(buf.chunks(4).filter(|p| p != &[0, 0, 0, 0]).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn beyond_horizon_or_behind_draws_nothing() {
+        let far = vec![square(1, 10.0, 0.0, 0.001, 50.0)];
+        let (w, h) = (160, 120);
+        let mut buf = vec![0u8; w * h * 4];
+        draw_buildings(&mut buf, w, h, &cam(0.0, 0.0, 1.0, 80.0), &far, SUN);
+        assert_eq!(changed(&buf), 0);
+    }
+
+    #[test]
+    fn near_tall_building_hides_far_one() {
+        // Looking north from just south of both; the near one is taller and wider.
+        let near = square(1, 0.0010, -0.0010, 0.0020, 200.0);
+        let far = square(2, 0.0050, -0.0005, 0.0010, 20.0);
+        let (w, h) = (200, 150);
+        let c = cam(0.0, 0.0, 0.002, 80.0);
+        let mut only_near = vec![0u8; w * h * 4];
+        draw_buildings(&mut only_near, w, h, &c, &[near.clone()], SUN);
+        let mut both = vec![0u8; w * h * 4];
+        draw_buildings(&mut both, w, h, &c, &[far, near], SUN);
+        assert!(changed(&only_near) > 0);
+        assert_eq!(only_near, both, "far building leaked through the near one");
+    }
+
+    #[test]
+    fn degenerate_footprints_do_not_panic() {
+        let b = vec![
+            Building { id: 1, footprint: vec![], height_m: 10.0, min_height_m: 0.0 },
+            Building { id: 2, footprint: vec![(37.8, -122.4), (37.8001, -122.4)], height_m: 10.0, min_height_m: 0.0 },
+        ];
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        draw_buildings(&mut buf, 64, 64, &cam(37.8, -122.4, 0.1, 0.0), &b, SUN);
+    }
+}

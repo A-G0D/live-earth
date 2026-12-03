@@ -133,3 +133,16 @@ fn lum3(p: [u8; 3]) -> u32 { p.iter().map(|&v| v as u32).sum() }
     let n = px(&render_earth(&scene, &cam(-slat, slon + 180., 20000.), W, H), W / 2, H / 2);
     assert!(lum3(n) < 20, "night side should stay dark: {n:?}");
 }
+
+#[test]
+fn tilted_view_spans_exactly_fov() {
+    // Screen up must stay perpendicular to the view direction when tilted.
+    for tilt in [0.0, 45.0, 80.0] {
+        let c = EarthCam { lat: 10.0, lon: 20.0, alt_km: 1.0, heading_deg: 30.0, tilt_deg: tilt, fov_y_deg: 60.0 };
+        let (w, h) = (400usize, 300usize);
+        let top = c.ray(200.0, 0.0, w, h);
+        let bot = c.ray(200.0, 300.0, w, h);
+        let ang = top.dot(bot).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!((ang - 60.0).abs() < 0.01, "tilt {tilt}: {ang}");
+    }
+}

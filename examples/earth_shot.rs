@@ -112,6 +112,7 @@ fn main() {
         ("orbit", EarthCam { lat: 20., lon: -40., alt_km: 20000., heading_deg: 0., tilt_deg: 0., fov_y_deg: 40. }),
         ("city", EarthCam { lat: 37.7749, lon: -122.4194, alt_km: 12., heading_deg: 0., tilt_deg: 0., fov_y_deg: 50. }),
         ("street", EarthCam { lat: 37.80845, lon: -122.41575, alt_km: 0.25, heading_deg: 0., tilt_deg: 0., fov_y_deg: 50. }),
+        ("bldg", EarthCam { lat: 37.8015, lon: -122.4182, alt_km: 0.25, heading_deg: 0., tilt_deg: 60., fov_y_deg: 50. }),
         ("tilt", EarthCam { lat: 37.76, lon: -122.42, alt_km: 3., heading_deg: 20., tilt_deg: 65., fov_y_deg: 50. }),
     ];
     for (name, cam) in views {
@@ -132,7 +133,11 @@ fn main() {
             eprintln!("{name}: fetched {fetched}");
         }
         let t0 = Instant::now();
-        let buf = render_earth(&scene, &cam, w, h);
+        let mut buf = render_earth(&scene, &cam, w, h);
+        if name == "bldg" {
+            let b = gpui_hello::buildings::parse_osm(include_str!("../tests/data/osm_buildings.json")).unwrap();
+            gpui_hello::buildings::draw_buildings(&mut buf, w, h, &cam, &b, gpui_hello::geo::sun_dir(t));
+        }
         eprintln!("{name}: {:.1} ms/frame", t0.elapsed().as_secs_f64() * 1e3);
         save(name, &buf, w, h);
     }

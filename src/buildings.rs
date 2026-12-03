@@ -1,5 +1,7 @@
 //! Parse OSM API 0.6 `map.json` responses into building footprints.
 
+use crate::earth::{ray_sphere, EarthCam};
+use crate::geo::{lla_to_xyz, DVec3, EARTH_RADIUS_KM};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -119,4 +121,322 @@ pub fn map_url(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> String {
     format!(
         "https://api.openstreetmap.org/api/0.6/map.json?bbox={lon0},{lat0},{lon1},{lat1}"
     )
+}
+
+/// Camera basis matching `earth::View`, used to project building geometry.
+struct CamView {
+    eye: DVec3,
+    fwd: DVec3,
+    right: DVec3,
+    sup: DVec3,
+    focal: f64,
+    cx: f64,
+    cy: f64,
+}
+
+impl CamView {
+    fn new(cam: &EarthCam, w: usize, h: usize) -> Option<CamView> {
+        if w == 0 || h == 0 || !(cam.fov_y_deg > 0.0 && cam.fov_y_deg < 180.0) {
+            return None;
+        }
+        let (lat, lon) = (cam.lat.to_radians(), cam.lon.to_radians());
+        let (sl, cl) = lat.sin_cos();
+        let (so, co) = lon.sin_cos();
+        let up = DVec3::new(cl * so, sl, cl * co);
+        let north = DVec3::new(-sl * so, cl, -sl * co);
+        let east = DVec3::new(co, 0.0, -so);
+        let hd = cam.heading_deg.to_radians();
+        let sup = north * hd.cos() + east * hd.sin();
+        let tilt = cam.tilt_deg.to_radians();
+        let fwd = (-up) * tilt.cos() + sup * tilt.sin();
+        // screen-up tilts with the view so it stays perpendicular to fwd
+        let sup = sup * tilt.cos() + up * tilt.sin();
+        let right = fwd.cross(sup).normalize();
+        Some(CamView {
+            eye: cam.eye(),
+            fwd,
+            right,
+            sup,
+            focal: h as f64 * 0.5 / (cam.fov_y_deg.to_radians() * 0.5).tan(),
+            cx: w as f64 * 0.5,
+            cy: h as f64 * 0.5,
+        })
+    }
+
+    /// Screen position and camera-forward depth of a world point.
+    fn project(&self, p: DVec3) -> Option<(f64, f64, f64)> {
+        let v = p - self.eye;
+        let z = v.dot(self.fwd);
+        if z < 1e-6 {
+            return None;
+        }
+        let x = self.cx + self.focal * v.dot(self.right) / z;
+        let y = self.cy - self.focal * v.dot(self.sup) / z;
+        if x.is_finite() && y.is_finite() {
+            Some((x, y, z))
+        } else {
+            None
+        }
+    }
+}
+
+fn cross2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn srgb_u8(c: f64) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
+/// Lambert-shaded linear albedo -> BGRA bytes.
+fn shade(albedo: [f64; 3], light: f64) -> [u8; 4] {
+    [
+        srgb_u8(albedo[2] * light),
+        srgb_u8(albedo[1] * light),
+        srgb_u8(albedo[0] * light),
+        255,
+    ]
+}
+
+/// Rasterizes one depth-tested triangle; `verts` are screen `(x, y, z)`.
+fn raster_triangle(
+    depth: &mut [f32],
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    verts: [(f64, f64, f64); 3],
+    color: [u8; 4],
+) {
+    let (a, b, c) = (
+        (verts[0].0, verts[0].1),
+        (verts[1].0, verts[1].1),
+        (verts[2].0, verts[2].1),
+    );
+    let area = cross2(a, b, c);
+    if !area.is_finite() || area.abs() < 1e-12 {
+        return;
+    }
+    let (min_x, max_x) = (a.0.min(b.0).min(c.0), a.0.max(b.0).max(c.0));
+    let (min_y, max_y) = (a.1.min(b.1).min(c.1), a.1.max(b.1).max(c.1));
+    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
+        return;
+    }
+    let x0 = min_x.floor().max(0.0) as usize;
+    let y0 = min_y.floor().max(0.0) as usize;
+    let x1 = max_x.ceil().min(w as f64 - 1.0).max(0.0) as usize;
+    let y1 = max_y.ceil().min(h as f64 - 1.0).max(0.0) as usize;
+    if x0 > x1 || y0 > y1 || x0 >= w || y0 >= h {
+        return;
+    }
+    for y in y0..=y1 {
+        let py = y as f64 + 0.5;
+        for x in x0..=x1 {
+            let px = x as f64 + 0.5;
+            let l0 = cross2((b.0, b.1), (c.0, c.1), (px, py)) / area;
+            let l1 = cross2((c.0, c.1), (a.0, a.1), (px, py)) / area;
+            let l2 = 1.0 - l0 - l1;
+            if l0 < 0.0 || l1 < 0.0 || l2 < 0.0 {
+                continue;
+            }
+            let z = l0 * verts[0].2 + l1 * verts[1].2 + l2 * verts[2].2;
+            let i = y * w + x;
+            if z < depth[i] as f64 {
+                depth[i] = z as f32;
+                buf[i * 4..i * 4 + 4].copy_from_slice(&color);
+            }
+        }
+    }
+}
+
+/// Ear-clips a simple polygon given in a consistent 2D frame. Returns index
+/// triples; falls back to a fan if no ear can be found.
+fn ear_clip(pts: &[(f64, f64)]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    let mut out = Vec::new();
+    if n < 3 {
+        return out;
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    let area: f64 = (0..n)
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    if area < 0.0 {
+        idx.reverse();
+    }
+    let mut guard = n * n + 16;
+    while idx.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let ia = idx[(i + m - 1) % m];
+            let ib = idx[i];
+            let ic = idx[(i + 1) % m];
+            let (a, b, c) = (pts[ia], pts[ib], pts[ic]);
+            if cross2(a, b, c) <= 0.0 {
+                continue;
+            }
+            let mut empty = true;
+            for &j in idx.iter() {
+                if j == ia || j == ib || j == ic {
+                    continue;
+                }
+                let p = pts[j];
+                let d1 = cross2(a, b, p);
+                let d2 = cross2(b, c, p);
+                let d3 = cross2(c, a, p);
+                if (d1 > 0.0 && d2 > 0.0 && d3 > 0.0) || (d1 < 0.0 && d2 < 0.0 && d3 < 0.0) {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                out.push([ia, ib, ic]);
+                idx.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            for k in 1..idx.len() - 1 {
+                out.push([idx[0], idx[k], idx[k + 1]]);
+            }
+            idx.clear();
+        }
+    }
+    if idx.len() == 3 {
+        out.push([idx[0], idx[1], idx[2]]);
+    }
+    out
+}
+
+/// Draws extruded buildings over an existing BGRA frame, depth-tested.
+pub fn draw_buildings(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cam: &EarthCam,
+    b: &[Building],
+    sun: DVec3,
+) {
+    if w == 0 || h == 0 || buf.len() < w * h * 4 {
+        return;
+    }
+    let Some(view) = CamView::new(cam, w, h) else {
+        return;
+    };
+    let sun = if sun.length() > 0.0 {
+        sun.normalize()
+    } else {
+        DVec3::new(0.0, 0.0, 1.0)
+    };
+
+    const WALL: [f64; 3] = [0.72, 0.70, 0.66];
+    const ROOF: [f64; 3] = [0.72 * 0.85, 0.70 * 0.85, 0.66 * 0.85];
+
+    let mut depth = vec![f32::INFINITY; w * h];
+
+    for bld in b {
+        // Drop repeated vertices, including the closing one.
+        let mut fp: Vec<(f64, f64)> = Vec::with_capacity(bld.footprint.len());
+        for &p in &bld.footprint {
+            if fp.last() != Some(&p) {
+                fp.push(p);
+            }
+        }
+        if fp.len() >= 2 && fp.first() == fp.last() {
+            fp.pop();
+        }
+        if fp.len() < 3 {
+            continue;
+        }
+
+        // Cull buildings hidden behind the globe.
+        let (flat, flon) = fp[0];
+        let ground = lla_to_xyz(flat, flon, 0.0);
+        let to_p = ground - view.eye;
+        let dist = to_p.length();
+        if dist > 0.0 {
+            if let Some(t) = ray_sphere(view.eye, to_p * (1.0 / dist), EARTH_RADIUS_KM - 0.001) {
+                if t < dist - 1e-6 {
+                    continue;
+                }
+            }
+        }
+
+        let n = fp.len();
+        let base_km = bld.min_height_m / 1000.0;
+        let top_km = bld.height_m / 1000.0;
+        let bottom: Vec<DVec3> = fp
+            .iter()
+            .map(|&(lat, lon)| lla_to_xyz(lat, lon, base_km))
+            .collect();
+        let top: Vec<DVec3> = fp
+            .iter()
+            .map(|&(lat, lon)| lla_to_xyz(lat, lon, top_km))
+            .collect();
+
+        // Walls: one quad per footprint edge.
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (a0, b0, a1, b1) = (bottom[i], bottom[j], top[i], top[j]);
+            let edge = b0 - a0;
+            let mid_up = ((a0 + b0) * 0.5).normalize();
+            let normal = mid_up.cross(edge);
+            let len = normal.length();
+            if len == 0.0 || !len.is_finite() {
+                continue;
+            }
+            let normal = normal * (1.0 / len);
+            let light = 0.35 + 0.65 * normal.dot(sun).abs();
+            let color = shade(WALL, light);
+            for tri in [[a0, b0, b1], [a0, b1, a1]] {
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    view.project(tri[0]),
+                    view.project(tri[1]),
+                    view.project(tri[2]),
+                ) else {
+                    continue;
+                };
+                raster_triangle(&mut depth, buf, w, h, [v0, v1, v2], color);
+            }
+        }
+
+        // Roof: triangulate the footprint in a local planar frame.
+        let (mut slat, mut slon) = (0.0, 0.0);
+        for &(lat, lon) in &fp {
+            slat += lat;
+            slon += lon;
+        }
+        let (clat, clon) = (slat / n as f64, slon / n as f64);
+        let coslat = clat.to_radians().cos().abs().max(1e-6);
+        let local: Vec<(f64, f64)> = fp
+            .iter()
+            .map(|&(lat, lon)| ((lon - clon) * coslat, lat - clat))
+            .collect();
+        let roof_pts: Vec<DVec3> = top.clone();
+        let roof_up = lla_to_xyz(clat, clon, 0.0).normalize();
+        let roof_light = 0.35 + 0.65 * roof_up.dot(sun).max(0.0);
+        let roof_color = shade(ROOF, roof_light);
+        for tri in ear_clip(&local) {
+            let (Some(v0), Some(v1), Some(v2)) = (
+                view.project(roof_pts[tri[0]]),
+                view.project(roof_pts[tri[1]]),
+                view.project(roof_pts[tri[2]]),
+            ) else {
+                continue;
+            };
+            raster_triangle(&mut depth, buf, w, h, [v0, v1, v2], roof_color);
+        }
+    }
 }

@@ -65,6 +65,8 @@ impl View {
         let sup = north * hd.cos() + east * hd.sin();
         let tilt = cam.tilt_deg.to_radians();
         let fwd = (-up) * tilt.cos() + sup * tilt.sin();
+        // screen-up tilts with the view so it stays perpendicular to fwd
+        let sup = sup * tilt.cos() + up * tilt.sin();
         let right = fwd.cross(sup).normalize();
         let tan_half = (cam.fov_y_deg.to_radians() * 0.5).tan();
         View {
