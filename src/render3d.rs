@@ -28,6 +28,217 @@ impl Neg for Vec3 { type Output = Vec3; fn neg(self) -> Vec3 { Vec3::new(-self.x
 /// Component-wise product, for modulating an albedo by a light colour.
 fn mul3(a: Vec3, b: Vec3) -> Vec3 { Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z) }
 
+/// sRGB 8-bit -> linear f32 lookup table.
+fn srgb_lut() -> [f32; 256] {
+    let mut t = [0.0f32; 256];
+    for (i, slot) in t.iter_mut().enumerate() {
+        let c = i as f32 / 255.0;
+        *slot = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    }
+    t
+}
+
+/// Build the next mip level by 2x2 box averaging in linear space. Rows are
+/// split across threads; only the previous level and the new one are alive.
+fn build_mip(prev: &(usize, usize, Vec<f32>)) -> (usize, usize, Vec<f32>) {
+    let (pw, ph) = (prev.0, prev.1);
+    let src = &prev.2;
+    let nw = (pw / 2).max(1);
+    let nh = (ph / 2).max(1);
+    let row_len = nw * 3;
+    let mut out = vec![0.0f32; row_len * nh];
+
+    let want = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads = want.max(1).min(nh);
+    let rows_per = (nh + threads - 1) / threads;
+
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in out.chunks_mut(rows_per * row_len).enumerate() {
+            let y_start = chunk_index * rows_per;
+            scope.spawn(move || {
+                for (ri, row) in chunk.chunks_mut(row_len).enumerate() {
+                    let y = y_start + ri;
+                    let sy0 = (2 * y).min(ph - 1);
+                    let sy1 = (sy0 + 1).min(ph - 1);
+                    for x in 0..nw {
+                        let sx0 = (2 * x).min(pw - 1);
+                        let sx1 = (sx0 + 1).min(pw - 1);
+                        let i00 = (sy0 * pw + sx0) * 3;
+                        let i10 = (sy0 * pw + sx1) * 3;
+                        let i01 = (sy1 * pw + sx0) * 3;
+                        let i11 = (sy1 * pw + sx1) * 3;
+                        for c in 0..3 {
+                            row[x * 3 + c] =
+                                0.25 * (src[i00 + c] + src[i10 + c] + src[i01 + c] + src[i11 + c]);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (nw, nh, out)
+}
+
+/// Equirectangular sphere texture. `rgb` keeps the sRGB 8-bit level 0 exactly
+/// as supplied; `mips` holds linear-RGB levels, with level 0 first.
+pub struct Texture {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+    mips: Vec<(usize, usize, Vec<f32>)>,
+}
+
+impl std::fmt::Debug for Texture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Texture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+impl PartialEq for Texture {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.rgb == other.rgb
+    }
+}
+
+impl Texture {
+    /// Convert the sRGB level-0 pixels to linear RGB and build the mip pyramid,
+    /// halving both dimensions (to a minimum of 1) in linear space.
+    pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Texture {
+        let n = width * height * 3;
+        let lut = srgb_lut();
+        let mut level0 = vec![0.0f32; n];
+        if n > 0 {
+            let want = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1);
+            let threads = want.max(1).min(n);
+            let chunk = (n + threads - 1) / threads;
+            std::thread::scope(|scope| {
+                for (out, src) in level0.chunks_mut(chunk).zip(rgb.chunks(chunk)) {
+                    let lut = &lut;
+                    scope.spawn(move || {
+                        for (o, &b) in out.iter_mut().zip(src.iter()) {
+                            *o = lut[b as usize];
+                        }
+                    });
+                }
+            });
+        }
+
+        let mut mips = Vec::with_capacity(8);
+        mips.push((width, height, level0));
+        loop {
+            let pw = mips.last().unwrap().0;
+            if pw <= 2 { break; }
+            let next = build_mip(mips.last().unwrap());
+            mips.push(next);
+        }
+
+        Texture { width, height, rgb, mips }
+    }
+
+    /// Number of mip levels, including the full-resolution level 0.
+    pub fn levels(&self) -> usize { self.mips.len() }
+
+    /// Bilinear sample in linear RGB. `dir` is a direction in texture space
+    /// (equirectangular: lon = atan2(x, z), lat = asin(y)), `lod` the mip level.
+    pub fn sample(&self, dir: Vec3, lod: f32) -> Vec3 {
+        const PI: f32 = std::f32::consts::PI;
+        let dir = dir.normalize();
+        let lon = dir.x.atan2(dir.z);
+        let lat = dir.y.clamp(-1.0, 1.0).asin();
+        let u = 0.5 + lon / (2.0 * PI);
+        let v = 0.5 - lat / PI;
+
+        let level = if lod.is_finite() { lod.round().max(0.0) as usize } else { 0 };
+        let level = level.min(self.mips.len().saturating_sub(1));
+        let (w, h, px) = &self.mips[level];
+        let (w, h) = (*w, *h);
+
+        // Texel centers at (i + 0.5) / dim, wrap horizontally, clamp vertically.
+        let fx = u * w as f32 - 0.5;
+        let fx0 = fx.floor();
+        let tx = fx - fx0;
+        let x0 = (fx0 as i64).rem_euclid(w as i64) as usize;
+        let x1 = (x0 + 1) % w;
+
+        let fy = (v * h as f32 - 0.5).clamp(0.0, (h as f32 - 1.0));
+        let fy0 = fy.floor();
+        let ty = fy - fy0;
+        let y0 = fy0 as usize;
+        let y1 = (y0 + 1).min(h - 1);
+
+        let at = |x: usize, y: usize| {
+            let i = (y * w + x) * 3;
+            Vec3::new(px[i], px[i + 1], px[i + 2])
+        };
+        let lerp = |a: Vec3, b: Vec3, t: f32| a + (b - a) * t;
+        let top = lerp(at(x0, y0), at(x1, y0), tx);
+        let bottom = lerp(at(x0, y1), at(x1, y1), tx);
+        lerp(top, bottom, ty)
+    }
+
+    /// Load an image as an equirectangular texture, caching the decoded sRGB
+    /// bytes next to it as `<path>.raw`.
+    pub fn load(path: &std::path::Path) -> Result<Texture, String> {
+        let mut raw_os = path.as_os_str().to_os_string();
+        raw_os.push(".raw");
+        let raw_path = std::path::PathBuf::from(raw_os);
+        if raw_path.exists() {
+            if let Some(texture) = read_raw(&raw_path) {
+                return Ok(texture);
+            }
+        }
+
+        let mut reader = image::ImageReader::open(path)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        // The real moon map is 27360x13680, past the default 512 MB cap.
+        reader.no_limits();
+        let decoded = reader.decode().map_err(|e| e.to_string())?;
+        let image = decoded.to_rgb8();
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let rgb = image.into_raw();
+        write_raw(&raw_path, width, height, &rgb)?;
+        Ok(Texture::new(width, height, rgb))
+    }
+}
+
+/// Read a `<image>.raw` cache: magic, u32 LE width, u32 LE height, sRGB bytes.
+fn read_raw(path: &std::path::Path) -> Option<Texture> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 16 || &data[0..8] != b"MOONRGB1" {
+        return None;
+    }
+    let width = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+    let height = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    let need = 16usize
+        .checked_add(width.checked_mul(height)?.checked_mul(3)?)?;
+    if data.len() < need {
+        return None;
+    }
+    let rgb = data[16..need].to_vec();
+    Some(Texture::new(width, height, rgb))
+}
+
+fn write_raw(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut out = std::io::BufWriter::new(file);
+    out.write_all(b"MOONRGB1").map_err(|e| e.to_string())?;
+    out.write_all(&(width as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    out.write_all(&(height as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    out.write_all(rgb).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+
 /// Orbit camera. eye = target + distance * (cos(pitch)*sin(yaw), sin(pitch), cos(pitch)*cos(yaw)).
 /// roll rotates right/up around forward.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +302,8 @@ pub struct Scene {
     pub sphere_center: Vec3, pub sphere_radius: f32, pub sphere_color: Vec3,
     /// Weight of the Blinn-Phong specular term; 0 gives a perfectly matte surface.
     pub sphere_specular: f32,
+    /// Equirectangular albedo map for the sphere; overrides `sphere_color` when set.
+    pub texture: Option<std::sync::Arc<Texture>>,
     pub ambient: Vec3,
     pub lights: Vec<Light>,
 }
@@ -105,6 +318,7 @@ impl Scene {
             sphere_radius: 1.0,
             sphere_color: Vec3::new(0.6, 0.6, 0.6),
             sphere_specular: 0.0,
+            texture: None,
             ambient: Vec3::new(0.0, 0.0, 0.0),
             lights: vec![
                 Light {
@@ -208,18 +422,58 @@ fn shade_surface(
 }
 
 /// Linear RGB radiance for the ray through (u,v): black background, otherwise ambient + sum over enabled lights of Blinn-Phong (shadowed when casts_shadow).
+/// Uses mip level 0 for a textured sphere; `render` calls `shade_pixel_lod` with the pixel footprint.
 pub fn shade_pixel(scene: &Scene, cam: &Camera, u: f32, v: f32, aspect: f32) -> Vec3 {
+    shade_pixel_at(scene, cam, u, v, aspect, None)
+}
+
+/// Like `shade_pixel`, but selects the texture mip level from the pixel footprint.
+/// `pixel_height` is the render target height in pixels; when it is 0 no LOD is
+/// applied. Larger mip levels are chosen as the sphere surface recedes or turns away.
+pub fn shade_pixel_lod(
+    scene: &Scene,
+    cam: &Camera,
+    u: f32,
+    v: f32,
+    aspect: f32,
+    pixel_height: usize,
+) -> Vec3 {
+    shade_pixel_at(scene, cam, u, v, aspect, Some(pixel_height))
+}
+
+fn shade_pixel_at(
+    scene: &Scene,
+    cam: &Camera,
+    u: f32,
+    v: f32,
+    aspect: f32,
+    pixel_height: Option<usize>,
+) -> Vec3 {
     let (origin, dir) = cam.ray(u, v, aspect);
-    match hit(scene, cam, u, v, aspect) {
-        Hit::Sky => Vec3::new(0.0, 0.0, 0.0),
-        Hit::Sphere => {
-            let t = hit_sphere(origin, dir, scene.sphere_center, scene.sphere_radius)
-                .unwrap_or(f32::INFINITY);
-            let p = origin + dir * t;
-            let normal = (p - scene.sphere_center).normalize();
-            shade_surface(scene, dir, p, normal, scene.sphere_color, true)
+    let Some(t) = hit_sphere(origin, dir, scene.sphere_center, scene.sphere_radius) else {
+        return Vec3::new(0.0, 0.0, 0.0);
+    };
+    let p = origin + dir * t;
+    let normal = (p - scene.sphere_center).normalize();
+    let albedo = match &scene.texture {
+        Some(texture) => {
+            let lod = match pixel_height {
+                Some(height) if height > 0 && texture.width > 0 => {
+                    // World-space size of one pixel at this hit, stretched by the
+                    // viewing angle, over the world-space size of one texel.
+                    let pixel_world =
+                        t * 2.0 * (cam.fov_y * 0.5).tan() / height as f32 / normal.dot(-dir).max(0.2);
+                    let texel_world =
+                        2.0 * std::f32::consts::PI * scene.sphere_radius / texture.width as f32;
+                    (pixel_world / texel_world).log2()
+                }
+                _ => 0.0,
+            };
+            texture.sample(normal, lod)
         }
-    }
+        None => scene.sphere_color,
+    };
+    shade_surface(scene, dir, p, normal, albedo, true)
 }
 
 fn tonemap_gamma(c: f32) -> u8 {
@@ -248,7 +502,7 @@ pub fn render(scene: &Scene, cam: &Camera, width: usize, height: usize) -> Vec<u
                     let x = i % width;
                     let u = 2.0 * (x as f32 + 0.5) / width as f32 - 1.0;
                     let v = 1.0 - 2.0 * (y as f32 + 0.5) / height as f32;
-                    let c = shade_pixel(scene, cam, u, v, aspect);
+                    let c = shade_pixel_lod(scene, cam, u, v, aspect, height);
                     px[0] = tonemap_gamma(c.z); // B
                     px[1] = tonemap_gamma(c.y); // G
                     px[2] = tonemap_gamma(c.x); // R
