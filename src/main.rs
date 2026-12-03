@@ -97,7 +97,7 @@ impl Viewer {
         let (tx, asset_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let assets = [
-                (BASE, "assets/earth/bmng_dec_21600.jpg"),
+                (BASE, "assets/earth/bmng_200412_21600.jpg"),
                 (NIGHT, "assets/earth/blackmarble_2016_13500.jpg"),
                 (STARS, "assets/stars/starmap_2020_16k.exr"),
             ];

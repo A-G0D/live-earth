@@ -93,3 +93,43 @@ fn solid_tex(r: u8, g: u8, b: u8) -> Arc<gpui_hello::render3d::Texture> {
     let (a, b) = (px(&render_earth(&real, &c, W, H), W / 2, H / 2), px(&render_earth(&day, &c, W, H), W / 2, H / 2));
     assert!(b[0] > 150 && b[0] as u32 > 4 * a[0] as u32 + 10, "daylight {b:?} vs real {a:?}");
 }
+
+// Disc radius at 20000 km altitude with fov 60 over 120 px is ~26 px; probe at half that.
+const HALF_R: usize = 13;
+fn lum3(p: [u8; 3]) -> u32 { p.iter().map(|&v| v as u32).sum() }
+
+#[test] fn base_texture_wins_when_far_imagery_when_near() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let red = Arc::new(Red(Mutex::new(vec![])));
+    let scene = EarthScene { unix_time: t, imagery: Some(red), base: Some(solid_tex(40, 160, 60)), ..EarthScene::default() };
+    let far = px(&render_earth(&scene, &cam(slat, slon, 20000.), W, H), W / 2 + HALF_R, H / 2);
+    assert!(far[1] as u32 > far[0] as u32 + 30, "far view should show the base texture (green): {far:?}");
+    let near = px(&render_earth(&scene, &cam(slat, slon, 0.2), W, H), W / 2, H / 2);
+    assert!(near[0] as u32 > near[1] as u32 + 30, "near view should show imagery (red): {near:?}");
+}
+
+#[test] fn sun_glint_on_dark_ocean() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let scene = EarthScene { unix_time: t, base: Some(solid_tex(2, 5, 20)), ..EarthScene::default() };
+    let img = render_earth(&scene, &cam(slat, slon, 20000.), W, H);
+    let (c, off) = (lum3(px(&img, W / 2, H / 2)), lum3(px(&img, W / 2 + HALF_R, H / 2)));
+    assert!(c > 2 * off.max(1), "glint at the sub-solar point: centre {c} vs off-centre {off}");
+    // land (bright albedo) gets no specular hot spot
+    let land = EarthScene { base: Some(solid_tex(150, 120, 80)), ..scene.clone() };
+    let img = render_earth(&land, &cam(slat, slon, 20000.), W, H);
+    let (c, off) = (lum3(px(&img, W / 2, H / 2)), lum3(px(&img, W / 2 + HALF_R, H / 2)));
+    assert!(c < off * 3 / 2, "no glint on land: centre {c} vs off-centre {off}");
+}
+
+#[test] fn atmosphere_turns_dark_ground_blue() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let scene = EarthScene { unix_time: t, base: Some(solid_tex(8, 8, 8)), ..EarthScene::default() };
+    let p = px(&render_earth(&scene, &cam(slat, slon, 20000.), W, H), W / 2 + HALF_R, H / 2);
+    assert!(p[2] as u32 > p[0] as u32 + 15 && p[2] > p[1], "lit dark ground should read blue: {p:?}");
+    // night side stays dark: no scattering without sun
+    let n = px(&render_earth(&scene, &cam(-slat, slon + 180., 20000.), W, H), W / 2, H / 2);
+    assert!(lum3(n) < 20, "night side should stay dark: {n:?}");
+}

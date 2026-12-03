@@ -98,7 +98,7 @@ fn live_view(
 fn main() {
     std::fs::create_dir_all("target/tmp").unwrap();
     let t = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1796280629.0);
-    let base = Texture::load(Path::new("assets/earth/bmng_dec_21600.jpg")).map(Arc::new).ok();
+    let base = Texture::load(Path::new("assets/earth/bmng_200412_21600.jpg")).map(Arc::new).ok();
     let night = Texture::load(Path::new("assets/earth/blackmarble_2016_13500.jpg")).map(Arc::new).ok();
     let stars = Texture::load(Path::new("assets/stars/starmap_2020_16k.exr")).map(Arc::new).ok();
     let daylight = std::env::var("EARTH_DAYLIGHT").map(|v| v == "1").unwrap_or(false);

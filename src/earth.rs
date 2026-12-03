@@ -180,16 +180,35 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
                 let m_per_texel = std::f64::consts::TAU * 6_371_000.0 / tex.width as f64;
                 (m_per_px / m_per_texel).log2().max(0.0) as f32
             };
-            let albedo = scene
-                .imagery
-                .as_ref()
-                .and_then(|img| img.sample(lat, lon, m_per_px))
-                .or_else(|| {
-                    let base = scene.base.as_ref()?;
-                    let c = base.sample(to_vec3(n), tex_lod(base));
-                    Some([c.x, c.y, c.z])
-                })
-                .unwrap_or([0.05, 0.12, 0.3]);
+            let base = scene.base.as_ref().map(|b| {
+                let c = b.sample(to_vec3(n), tex_lod(b));
+                [c.x as f64, c.y as f64, c.z as f64]
+            });
+            // Blend by pixel footprint: imagery where zoomed in, the base texture
+            // once a pixel spans kilometres. Skip the imagery lookup entirely when
+            // the base texture has fully taken over.
+            let k = smoothstep(1000.0, 3000.0, m_per_px);
+            let imagery = if k >= 1.0 && base.is_some() {
+                None
+            } else {
+                scene
+                    .imagery
+                    .as_ref()
+                    .and_then(|img| img.sample(lat, lon, m_per_px))
+                    .map(|c| [c[0] as f64, c[1] as f64, c[2] as f64])
+            };
+            let albedo = match (imagery, base) {
+                (Some(i), Some(b)) => [
+                    i[0] * (1.0 - k) + b[0] * k,
+                    i[1] * (1.0 - k) + b[1] * k,
+                    i[2] * (1.0 - k) + b[2] * k,
+                ],
+                (Some(i), None) => i,
+                (None, Some(b)) => b,
+                (None, None) => [0.05, 0.12, 0.3],
+            };
+            // Dark pixels are ocean in the Blue Marble texture.
+            let water = 1.0 - smoothstep(0.02, 0.06, albedo[0].max(albedo[1]).max(albedo[2]));
 
             let ns = n.dot(sun);
             let day = if scene.daylight { 1.0 } else { smoothstep(-0.05, 0.1, ns) };
@@ -204,6 +223,15 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             for i in 0..3 {
                 let c = albedo[i] as f64 * lit;
                 col[i] = c * (1.0 - haze) + SKY[i] * haze;
+            }
+            // Rayleigh in-scatter: a thin blue airlight even over the lit disc, stronger
+            // toward the limb where the slant path through the atmosphere is longer.
+            let scatter = (0.05 + 0.10 * (1.0 - cosd)) * day * ns.max(0.0).sqrt();
+            // Sun glint: a tight specular hot spot on water near the reflection angle.
+            let h = (sun - d).normalize();
+            let spec = 0.8 * water * day * n.dot(h).max(0.0).powf(300.0) * ns.max(0.0);
+            for i in 0..3 {
+                col[i] += SKY[i] * scatter + [1.0, 0.95, 0.85][i] * spec;
             }
             if !scene.daylight {
                 if let Some(night) = &scene.night {
