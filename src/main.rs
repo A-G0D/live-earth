@@ -9,9 +9,10 @@ use gpui::{
     WindowOptions,
 };
 use gpui_hello::{
+    buildings::{draw_buildings, spawn_building_fetcher, Building},
     earth::{render_earth, EarthCam, EarthScene},
     earthnav::EarthNav,
-    geo::lla_to_xyz,
+    geo::{lla_to_xyz, sun_dir},
     gestures,
     gestures::Gesture,
     live::{fetch_celestrak, merge, spawn_adsblol, spawn_opensky, Plane, SatSet},
@@ -112,6 +113,13 @@ struct Viewer {
     sv_heading: f64,
     sv_pitch: f64,
     sv_fov: f64,
+    /// Requests to the background OSM building fetcher: `(lat, lon)` to look up.
+    bldg_req: mpsc::Sender<(f64, f64)>,
+    bldg_rx: mpsc::Receiver<Vec<Building>>,
+    /// Buildings around the last requested point.
+    buildings: Vec<Building>,
+    /// Where and when the last building lookup was sent, for throttling requests.
+    last_bldg_req: Option<(f64, f64, Instant)>,
 }
 
 impl Viewer {
@@ -140,6 +148,11 @@ impl Viewer {
         let (pano_req, pano_req_rx) = mpsc::channel();
         let (pano_tx, pano_rx) = mpsc::channel();
         spawn_pano_fetcher(pano_req_rx, pano_tx);
+
+        // Buildings: one worker fetches OSM footprints around each requested point.
+        let (bldg_req, bldg_req_rx) = mpsc::channel();
+        let (bldg_tx, bldg_rx) = mpsc::channel();
+        spawn_building_fetcher(bldg_req_rx, bldg_tx, "assets/osm".into());
 
         let (sat_tx, sat_rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -197,6 +210,10 @@ impl Viewer {
             sv_heading: 0.0,
             sv_pitch: 0.0,
             sv_fov: 75.0,
+            bldg_req,
+            bldg_rx,
+            buildings: Vec::new(),
+            last_bldg_req: None,
         }
     }
 
@@ -323,6 +340,11 @@ impl Render for Viewer {
             self.pending = pending;
             self.dirty = true;
         }
+        // Building lookups land from the background fetcher here; the newest wins.
+        while let Ok(buildings) = self.bldg_rx.try_recv() {
+            self.buildings = buildings;
+            self.dirty = true;
+        }
 
         let alt_km = self.nav.cam.alt_km;
         let (lat, lon) = (self.nav.cam.lat, self.nav.cam.lon);
@@ -340,6 +362,21 @@ impl Render for Viewer {
                 if due {
                     let _ = self.pano_req.send((lat, lon));
                     self.last_pano_req = Some((lat, lon, Instant::now()));
+                }
+            }
+            // Below 3 km, ask the fetcher for OSM buildings nearby. Re-ask at most
+            // every 3 s and only after moving 200 m.
+            if alt_km < 3.0 {
+                let due = match self.last_bldg_req {
+                    None => true,
+                    Some((plat, plon, at)) => {
+                        at.elapsed() > Duration::from_secs(3)
+                            && distance_m(plat, plon, lat, lon) > 200.0
+                    }
+                };
+                if due {
+                    let _ = self.bldg_req.send((lat, lon));
+                    self.last_bldg_req = Some((lat, lon, Instant::now()));
                 }
             }
             // Enter the pending pano once the camera zooms down onto it.
@@ -383,6 +420,23 @@ impl Render for Viewer {
                 )
             } else {
                 let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
+                if self.nav.cam.alt_km < 3.0 {
+                    // Daylight mode has no night-side sun shading to borrow, so
+                    // light the facades from the camera's own up vector.
+                    let sun = if self.scene.daylight {
+                        lla_to_xyz(self.nav.cam.lat, self.nav.cam.lon, 0.0).normalize()
+                    } else {
+                        sun_dir(self.scene.unix_time)
+                    };
+                    draw_buildings(
+                        &mut buf,
+                        rw,
+                        rh,
+                        &self.nav.cam,
+                        &self.buildings,
+                        sun,
+                    );
+                }
                 let now = self.scene.unix_time;
                 self.draw_traffic(&mut buf, rw, rh, now);
                 buf
@@ -443,9 +497,16 @@ impl Render for Viewer {
         if let Some(sel) = self.selection_text() {
             overlay = overlay.child(sel);
         }
-        let overlay = overlay.child(
-            "Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA Blue/Black Marble · OpenSky Network · adsb.lol (ODbL) · CelesTrak",
-        );
+        let attribution = "Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA Blue/Black Marble · OpenSky Network · adsb.lol (ODbL) · CelesTrak";
+        let attribution = if self.street.is_none()
+            && self.nav.cam.alt_km < 3.0
+            && !attribution.contains("OpenStreetMap")
+        {
+            format!("{attribution} · © OpenStreetMap contributors")
+        } else {
+            attribution.to_string()
+        };
+        let overlay = overlay.child(attribution);
 
         let mut root = div()
             .relative()
