@@ -7,4 +7,5 @@ pub mod geo;
 pub mod live;
 pub mod markers;
 pub mod sgp4;
+pub mod streetview;
 pub mod tiles;
