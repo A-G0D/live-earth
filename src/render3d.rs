@@ -94,9 +94,10 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// Unit sphere at origin, no floor, black background, zero ambient, exactly 5 lights in this order:
+    /// Unit sphere at origin, no floor, black background, zero ambient, exactly 6 lights in this order:
     /// "Key" warm directional (casts shadow), "Fill" cool directional, "Rim" from behind, "Point" point light at (2,3,2) (casts shadow),
-    /// "Far" white point light at (-60,40,80) with intensity 3.0 (casts shadow, no distance falloff).
+    /// "Far" white point light at (-60,40,80) with intensity 3.0 (casts shadow, no distance falloff),
+    /// "Under" soft cool directional traveling upward (0,1,0) at intensity 0.45 (no shadow).
     pub fn standard() -> Self {
         Self {
             sphere_center: Vec3::new(0.0, 0.0, 0.0),
@@ -143,6 +144,14 @@ impl Scene {
                     intensity: 3.0,
                     enabled: true,
                     casts_shadow: true,
+                },
+                Light {
+                    name: "Under",
+                    kind: LightKind::Directional { dir: Vec3::new(0.0, 1.0, 0.0).normalize() },
+                    color: Vec3::new(0.6, 0.7, 1.0),
+                    intensity: 0.45,
+                    enabled: true,
+                    casts_shadow: false,
                 },
             ],
         }
