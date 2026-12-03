@@ -1,3 +1,4 @@
+pub mod buildings;
 pub mod earth;
 pub mod earthnav;
 pub mod gestures;
