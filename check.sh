@@ -1,6 +1,8 @@
 #!/bin/sh
-# gate: builds, and main.rs opens a gpui window with a rendered view
+# gate: library contract tests pass, app builds, main.rs wires every input path
 set -e
+cargo test --quiet
 cargo build --quiet
-grep -q 'open_window' src/main.rs
-grep -q 'impl Render' src/main.rs
+for p in open_window 'impl Render' render3d::render RenderImage gestures::install Gesture::Magnify Gesture::Rotate Gesture::SmartMagnify on_scroll_wheel on_mouse_down on_mouse_move on_key_down drop_image smart_zoom; do
+  grep -q "$p" src/main.rs || { echo "main.rs missing: $p"; exit 1; }
+done
