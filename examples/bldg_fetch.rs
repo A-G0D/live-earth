@@ -8,6 +8,11 @@ fn main() {
     spawn_building_fetcher(req_rx, tx, "assets/osm".into());
     req_tx.send((37.8032, -122.4182)).unwrap();
     let t = std::time::Instant::now();
-    let b = rx.recv().unwrap();
-    println!("buildings {} in {:.1} s", b.len(), t.elapsed().as_secs_f64());
+    let (b, streets) = rx.recv().unwrap();
+    println!(
+        "buildings {} streets {} in {:.1} s",
+        b.len(),
+        streets.len(),
+        t.elapsed().as_secs_f64()
+    );
 }

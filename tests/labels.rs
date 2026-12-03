@@ -62,3 +62,18 @@ fn place_shows_countries_far_and_cities_near() {
         assert!(p.x >= 0.0 && p.x < 1600.0 && p.y >= 0.0 && p.y < 1000.0);
     }
 }
+
+#[test]
+fn parses_named_streets_from_osm_map_json() {
+    let s = gpui_hello::labels::parse_streets(&std::fs::read_to_string("tests/data/osm_streets.json").unwrap());
+    let names: Vec<&str> = s.iter().map(|l| l.name.as_str()).collect();
+    assert!(names.contains(&"Lombard Street") && names.contains(&"Hyde Street"), "{names:?}");
+    assert!(s.iter().all(|l| l.kind == LabelKind::Street && l.min_zoom >= 15.0));
+    // anchored on the way itself, inside the fixture's bbox near 37.80 N, -122.42 W
+    assert!(s.iter().all(|l| (l.lat - 37.801).abs() < 0.01 && (l.lon + 122.42).abs() < 0.01), "{s:?}");
+    // far out, streets never show; at street scale they do
+    let mut all = s.clone();
+    all.extend(parse_places(&std::fs::read_to_string("tests/data/ne_places_sample.geojson").unwrap()));
+    assert!(pick(&all, 10.0).iter().all(|&i| all[i].kind != LabelKind::Street));
+    assert!(pick(&all, 17.0).iter().any(|&i| all[i].kind == LabelKind::Street));
+}

@@ -158,7 +158,8 @@ mod fetch {
             for dj in -1..=1 {
                 let (i, j) = (7560 + di, -24484 + dj);
                 // fixture in two cells: the same ids must come back once
-                let body = if (di, dj) == (0, 0) || (di, dj) == (1, 0) { fix } else { r#"{"elements":[]}"# };
+                let streets = std::fs::read_to_string("tests/data/osm_streets.json").unwrap();
+                let body = if (di, dj) == (0, 0) || (di, dj) == (1, 0) { fix } else if (di, dj) == (0, 1) { streets.as_str() } else { r#"{"elements":[]}"# };
                 std::fs::write(dir.join(format!("{i}_{j}.json")), body).unwrap();
             }
         }
@@ -167,7 +168,11 @@ mod fetch {
         spawn_building_fetcher(req_rx, tx, dir.clone());
         req_tx.send((37.8032, -122.4182)).unwrap();
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("no reply from cache");
+        let (got, streets) = got;
         assert_eq!(got.len(), 61);
+        // street names from the same cells ride along, one label per name
+        let lombard = streets.iter().filter(|l| l.name == "Lombard Street").count();
+        assert_eq!(lombard, 1, "{:?}", streets.iter().map(|l| &l.name).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

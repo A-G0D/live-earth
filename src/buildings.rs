@@ -144,11 +144,12 @@ pub fn cell_bbox(i: i64, j: i64) -> (f64, f64, f64, f64) {
 /// on disk under `cache_dir` and in memory for the lifetime of the thread.
 pub fn spawn_building_fetcher(
     req: std::sync::mpsc::Receiver<(f64, f64)>,
-    tx: std::sync::mpsc::Sender<Vec<Building>>,
+    tx: std::sync::mpsc::Sender<(Vec<Building>, Vec<crate::labels::Label>)>,
     cache_dir: std::path::PathBuf,
 ) {
     std::thread::spawn(move || {
-        let mut cells: HashMap<(i64, i64), Vec<Building>> = HashMap::new();
+        let mut cells: HashMap<(i64, i64), (Vec<Building>, Vec<crate::labels::Label>)> =
+            HashMap::new();
         loop {
             // Block for the next request, then take only the newest queued point.
             let mut point = match req.recv() {
@@ -166,6 +167,9 @@ pub fn spawn_building_fetcher(
             let (ci, cj) = cell_of(point.0, point.1);
             let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
             let mut all = Vec::new();
+            let mut street_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut streets = Vec::new();
 
             for di in -1..=1i64 {
                 for dj in -1..=1i64 {
@@ -202,22 +206,31 @@ pub fn spawn_building_fetcher(
                             }
                         };
                         // Cache failures as empty so a cell is only tried once.
-                        let parsed = body
-                            .and_then(|b| parse_osm(&b).ok())
-                            .unwrap_or_default();
+                        let parsed = match body {
+                            Some(b) => (
+                                parse_osm(&b).unwrap_or_default(),
+                                crate::labels::parse_streets(&b),
+                            ),
+                            None => (Vec::new(), Vec::new()),
+                        };
                         cells.insert(key, parsed);
                     }
-                    if let Some(v) = cells.get(&key) {
-                        for b in v {
+                    if let Some((buildings, labels)) = cells.get(&key) {
+                        for b in buildings {
                             if seen.insert(b.id) {
                                 all.push(b.clone());
+                            }
+                        }
+                        for l in labels {
+                            if street_names.insert(l.name.clone()) {
+                                streets.push(l.clone());
                             }
                         }
                     }
                 }
             }
 
-            if tx.send(all).is_err() {
+            if tx.send((all, streets)).is_err() {
                 return;
             }
         }

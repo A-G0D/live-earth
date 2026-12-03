@@ -116,13 +116,15 @@ struct Viewer {
     sv_fov: f64,
     /// Requests to the background OSM building fetcher: `(lat, lon)` to look up.
     bldg_req: mpsc::Sender<(f64, f64)>,
-    bldg_rx: mpsc::Receiver<Vec<Building>>,
+    bldg_rx: mpsc::Receiver<(Vec<Building>, Vec<Label>)>,
     /// Buildings around the last requested point.
     buildings: Vec<Building>,
     /// Where and when the last building lookup was sent, for throttling requests.
     last_bldg_req: Option<(f64, f64, Instant)>,
     /// Country and city labels, loaded once from assets/labels.
     labels: Vec<Label>,
+    /// Number of startup labels (countries + places) in `labels`.
+    base_labels: usize,
 }
 
 impl Viewer {
@@ -178,6 +180,7 @@ impl Viewer {
         if let Ok(s) = std::fs::read_to_string("assets/labels/places.geojson") {
             labels.extend(gpui_hello::labels::parse_places(&s));
         }
+        let base_labels = labels.len();
         let now = Instant::now();
         Self {
             nav: EarthNav::new(home_cam()),
@@ -225,6 +228,7 @@ impl Viewer {
             buildings: Vec::new(),
             last_bldg_req: None,
             labels,
+            base_labels,
         }
     }
 
@@ -352,8 +356,10 @@ impl Render for Viewer {
             self.dirty = true;
         }
         // Building lookups land from the background fetcher here; the newest wins.
-        while let Ok(buildings) = self.bldg_rx.try_recv() {
+        while let Ok((buildings, streets)) = self.bldg_rx.try_recv() {
             self.buildings = buildings;
+            self.labels.truncate(self.base_labels);
+            self.labels.extend(streets);
             self.dirty = true;
         }
 
@@ -693,6 +699,17 @@ impl Render for Viewer {
                                 .text_xs()
                                 .text_color(rgb(0xf2e6c8))
                                 .child(l.name.to_uppercase()),
+                        );
+                    }
+                    LabelKind::Street => {
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px((p.x / s - l.name.len() as f64 * 3.0) as f32))
+                                .top(px((p.y / s - 7.0) as f32))
+                                .text_xs()
+                                .text_color(rgb(0xdddddd))
+                                .child(l.name.clone()),
                         );
                     }
                     LabelKind::City => {

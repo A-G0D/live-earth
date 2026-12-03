@@ -9,6 +9,8 @@ pub enum LabelKind {
     Country,
     /// A city or populated place.
     City,
+    /// A named street.
+    Street,
 }
 
 /// A positioned label with its visible zoom range.
@@ -59,6 +61,71 @@ pub fn parse_places(geojson: &str) -> Vec<Label> {
             min_zoom,
             max_zoom: 99.0,
             kind: LabelKind::City,
+        });
+    }
+    out
+}
+
+/// Parse an OSM map.json into one street label per named highway way.
+pub fn parse_streets(osm_json: &str) -> Vec<Label> {
+    use std::collections::{HashMap, HashSet};
+
+    let Ok(v) = serde_json::from_str::<Value>(osm_json) else {
+        return Vec::new();
+    };
+    let Some(elements) = v.get("elements").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut nodes: HashMap<i64, (f64, f64)> = HashMap::new();
+    for e in elements {
+        if e.get("type").and_then(Value::as_str) != Some("node") {
+            continue;
+        }
+        let (Some(id), Some(lat), Some(lon)) = (
+            e.get("id").and_then(Value::as_i64),
+            e.get("lat").and_then(Value::as_f64),
+            e.get("lon").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        nodes.insert(id, (lat, lon));
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in elements {
+        if e.get("type").and_then(Value::as_str) != Some("way") {
+            continue;
+        }
+        let Some(tags) = e.get("tags") else {
+            continue;
+        };
+        let (Some(name), Some(_)) = (
+            tags.get("name").and_then(Value::as_str),
+            tags.get("highway").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if seen.contains(name) {
+            continue;
+        }
+        let Some(ids) = e.get("nodes").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(id) = ids.get(ids.len() / 2).and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(&(lat, lon)) = nodes.get(&id) else {
+            continue;
+        };
+        seen.insert(name.to_string());
+        out.push(Label {
+            name: name.to_string(),
+            lat,
+            lon,
+            min_zoom: 16.0,
+            max_zoom: 99.0,
+            kind: LabelKind::Street,
         });
     }
     out
@@ -142,7 +209,7 @@ pub fn place(labels: &[Label], cam: &crate::earth::EarthCam, w: usize, h: usize,
         let width = l.name.chars().count() as f64 * char_w;
         let (bx, by) = match l.kind {
             LabelKind::Country => (x - width / 2.0, y - line_h / 2.0),
-            LabelKind::City => (x + 4.0, y - line_h / 2.0),
+            LabelKind::City | LabelKind::Street => (x + 4.0, y - line_h / 2.0),
         };
         points.push((idx, x, y));
         boxes.push((bx, by, width, line_h));
