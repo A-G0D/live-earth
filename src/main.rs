@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,10 +18,19 @@ struct Viewer {
     last_size: (usize, usize),
     drag: Option<(Point<Pixels>, bool)>, // (last position, panning)
     focus: FocusHandle,
+    texture_rx: mpsc::Receiver<Result<render3d::Texture, String>>,
+    texture_status: String,
 }
 
 impl Viewer {
     fn new(cx: &mut Context<Self>) -> Self {
+        let (tx, texture_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = render3d::Texture::load(std::path::Path::new(
+                "assets/lroc_color_poles.tif",
+            ));
+            let _ = tx.send(result);
+        });
         Self {
             nav: Nav::new(render3d::Camera::default_view()),
             scene: Scene::standard(),
@@ -29,6 +39,8 @@ impl Viewer {
             last_size: (0, 0),
             drag: None,
             focus: cx.focus_handle(),
+            texture_rx,
+            texture_status: "moon texture: loading…".to_string(),
         }
     }
 }
@@ -72,6 +84,7 @@ impl Render for Viewer {
                 if light.enabled { "on" } else { "off" }
             ));
         }
+        overlay = overlay.child(self.texture_status.clone());
         overlay = overlay.child(
             "scroll orbit · shift+scroll pan · cmd+scroll or pinch zoom · rotate gesture roll · \
              2-finger double-tap smart zoom · drag orbit · right/alt-drag pan · double-click or R reset",
@@ -224,6 +237,23 @@ fn main() {
                                                     view.nav.roll(deg.to_radians())
                                                 }
                                                 Gesture::SmartMagnify => view.nav.smart_zoom(),
+                                            }
+                                            got = true;
+                                        }
+                                        while let Ok(result) = view.texture_rx.try_recv() {
+                                            match result {
+                                                Ok(texture) => {
+                                                    view.texture_status = format!(
+                                                        "moon texture: {}x{}",
+                                                        texture.width, texture.height
+                                                    );
+                                                    view.scene.texture =
+                                                        Some(Arc::new(texture));
+                                                }
+                                                Err(e) => {
+                                                    view.texture_status =
+                                                        format!("moon texture: {e}");
+                                                }
                                             }
                                             got = true;
                                         }
