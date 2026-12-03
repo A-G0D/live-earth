@@ -1,4 +1,4 @@
-//! CPU raytracer: one sphere on an infinite ground plane, multi-light Blinn-Phong with hard shadows.
+//! CPU raytracer: one sphere against a black background, multi-light Blinn-Phong with hard shadows.
 use std::ops::{Add, Mul, Neg, Sub};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -89,22 +89,20 @@ pub struct Light { pub name: &'static str, pub kind: LightKind, pub color: Vec3,
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub sphere_center: Vec3, pub sphere_radius: f32, pub sphere_color: Vec3,
-    pub ground_y: f32, pub ground_color: Vec3, pub sky_color: Vec3, pub ambient: Vec3,
+    pub ambient: Vec3,
     pub lights: Vec<Light>,
 }
 
 impl Scene {
-    /// Unit sphere at origin, ground at y=-1, exactly 4 lights in this order:
-    /// "Key" warm directional (casts shadow), "Fill" cool directional, "Rim" from behind, "Point" point light at (2,3,2) (casts shadow).
+    /// Unit sphere at origin, no floor, black background, zero ambient, exactly 5 lights in this order:
+    /// "Key" warm directional (casts shadow), "Fill" cool directional, "Rim" from behind, "Point" point light at (2,3,2) (casts shadow),
+    /// "Far" white point light at (-60,40,80) with intensity 3.0 (casts shadow, no distance falloff).
     pub fn standard() -> Self {
         Self {
             sphere_center: Vec3::new(0.0, 0.0, 0.0),
             sphere_radius: 1.0,
             sphere_color: Vec3::new(0.9, 0.35, 0.3),
-            ground_y: -1.0,
-            ground_color: Vec3::new(0.55, 0.56, 0.6),
-            sky_color: Vec3::new(0.45, 0.62, 0.85),
-            ambient: Vec3::new(0.08, 0.09, 0.12),
+            ambient: Vec3::new(0.0, 0.0, 0.0),
             lights: vec![
                 Light {
                     name: "Key",
@@ -138,13 +136,21 @@ impl Scene {
                     enabled: true,
                     casts_shadow: true,
                 },
+                Light {
+                    name: "Far",
+                    kind: LightKind::Point { pos: Vec3::new(-60.0, 40.0, 80.0) },
+                    color: Vec3::new(1.0, 1.0, 1.0),
+                    intensity: 3.0,
+                    enabled: true,
+                    casts_shadow: true,
+                },
             ],
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Hit { Sky, Sphere, Ground }
+pub enum Hit { Sky, Sphere }
 
 const EPS: f32 = 1e-4;
 
@@ -159,23 +165,12 @@ fn hit_sphere(origin: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32>
     if t > EPS { Some(t) } else { None }
 }
 
-/// Distance along the ray to the ground plane, if it lies ahead.
-fn hit_ground(origin: Vec3, dir: Vec3, ground_y: f32) -> Option<f32> {
-    if dir.y.abs() <= 1e-6 { return None; }
-    let t = (ground_y - origin.y) / dir.y;
-    if t > EPS { Some(t) } else { None }
-}
-
-/// What the ray through (u,v) hits first.
+/// What the ray through (u,v) hits: the sphere, if any; otherwise the (black) background.
 pub fn hit(scene: &Scene, cam: &Camera, u: f32, v: f32, aspect: f32) -> Hit {
     let (origin, dir) = cam.ray(u, v, aspect);
-    let sphere = hit_sphere(origin, dir, scene.sphere_center, scene.sphere_radius);
-    let ground = hit_ground(origin, dir, scene.ground_y);
-    match (sphere, ground) {
-        (Some(ts), Some(tg)) => if ts <= tg { Hit::Sphere } else { Hit::Ground },
-        (Some(_), None) => Hit::Sphere,
-        (None, Some(_)) => Hit::Ground,
-        (None, None) => Hit::Sky,
+    match hit_sphere(origin, dir, scene.sphere_center, scene.sphere_radius) {
+        Some(_) => Hit::Sphere,
+        None => Hit::Sky,
     }
 }
 
@@ -233,22 +228,11 @@ fn shade_surface(
     color
 }
 
-/// Linear RGB radiance for the ray through (u,v): ambient + sum over enabled lights of Blinn-Phong (shadowed when casts_shadow).
+/// Linear RGB radiance for the ray through (u,v): black background, otherwise ambient + sum over enabled lights of Blinn-Phong (shadowed when casts_shadow).
 pub fn shade_pixel(scene: &Scene, cam: &Camera, u: f32, v: f32, aspect: f32) -> Vec3 {
     let (origin, dir) = cam.ray(u, v, aspect);
     match hit(scene, cam, u, v, aspect) {
-        Hit::Sky => {
-            // Vertical gradient: full sky colour at the top, dimmer toward the horizon.
-            let f = 0.55 + 0.45 * ((v + 1.0) * 0.5).clamp(0.0, 1.0);
-            scene.sky_color * f
-        }
-        Hit::Ground => {
-            let t = hit_ground(origin, dir, scene.ground_y).unwrap_or(f32::INFINITY);
-            let p = origin + dir * t;
-            let cell = (p.x.floor() + p.z.floor()) as i64;
-            let albedo = if cell & 1 == 0 { scene.ground_color } else { scene.ground_color * 0.85 };
-            shade_surface(scene, dir, p, Vec3::new(0.0, 1.0, 0.0), albedo, false)
-        }
+        Hit::Sky => Vec3::new(0.0, 0.0, 0.0),
         Hit::Sphere => {
             let t = hit_sphere(origin, dir, scene.sphere_center, scene.sphere_radius)
                 .unwrap_or(f32::INFINITY);

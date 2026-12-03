@@ -164,9 +164,10 @@ impl Render for Viewer {
                 cx.listener(|this: &mut Self, event: &KeyDownEvent, _window: &mut Window, cx| {
                     let mut handled = true;
                     match event.keystroke.key.as_str() {
-                        "1" | "2" | "3" | "4" => {
-                            let i = event.keystroke.key.as_bytes()[0] - b'1';
-                            if let Some(light) = this.scene.lights.get_mut(i as usize) {
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                            let digit = event.keystroke.key.as_bytes()[0];
+                            let i = (digit - b'1') as usize;
+                            if let Some(light) = this.scene.lights.get_mut(i) {
                                 light.enabled = !light.enabled;
                             }
                         }
