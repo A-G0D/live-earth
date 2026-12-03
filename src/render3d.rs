@@ -93,13 +93,22 @@ fn build_mips(width: usize, height: usize, level0: Vec<f32>) -> Vec<(usize, usiz
     mips
 }
 
-/// Coarse relief map (16-bit heights). Placeholder: `normal` currently returns
-/// the sphere normal unchanged; a later change will sample the height field.
-#[derive(Clone, Debug, PartialEq)]
+/// Coarse relief map (16-bit heights). Heights are in metres; one world unit
+/// is 0.5 m. `normal` perturbs the sphere normal by the height gradient.
+#[derive(Clone, PartialEq)]
 pub struct HeightMap {
     pub width: usize,
     pub height: usize,
     pub h: Vec<u16>,
+}
+
+impl std::fmt::Debug for HeightMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeightMap")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
 }
 
 impl HeightMap {
@@ -107,16 +116,137 @@ impl HeightMap {
         HeightMap { width, height, h }
     }
 
-    /// Load a 16-bit height map image (not implemented yet).
-    pub fn load(_path: &std::path::Path) -> Result<HeightMap, String> {
-        Err("HeightMap::load is not implemented yet".to_string())
+    /// Load a 16-bit height map image, caching the decoded samples next to it
+    /// as `<path>.raw` (magic `MOONHGT1`, u32 LE width, u32 LE height, then u16
+    /// LE samples).
+    pub fn load(path: &std::path::Path) -> Result<HeightMap, String> {
+        let mut raw_os = path.as_os_str().to_os_string();
+        raw_os.push(".raw");
+        let raw_path = std::path::PathBuf::from(raw_os);
+
+        if raw_path.exists() {
+            if let Some(map) = read_raw_height(&raw_path) {
+                return Ok(map);
+            }
+        }
+
+        let mut reader = image::ImageReader::open(path)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        reader.no_limits();
+        let decoded = reader.decode().map_err(|e| e.to_string())?;
+
+        let image = decoded.to_luma16();
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let h = image.into_raw();
+        write_raw_height(&raw_path, width, height, &h)?;
+        Ok(HeightMap::new(width, height, h))
     }
 
-    /// Perturb the sphere normal `dir` by the height gradient. Placeholder that
-    /// leaves the normal untouched.
-    pub fn normal(&self, dir: Vec3, _scale: f32, _lod: f32) -> Vec3 {
-        dir
+    /// Bilinear height sample in metres at equirectangular (u, v). Wrap
+    /// horizontally, clamp vertically; texel centres at (i + 0.5) / dim.
+    fn sample_uv(&self, u: f32, v: f32) -> f32 {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 {
+            return 0.0;
+        }
+        let fx = u * w as f32 - 0.5;
+        let fx0 = fx.floor();
+        let tx = fx - fx0;
+        let x0 = (fx0 as i64).rem_euclid(w as i64) as usize;
+        let x1 = (x0 + 1) % w;
+
+        let fy = (v * h as f32 - 0.5).clamp(0.0, h as f32 - 1.0);
+        let fy0 = fy.floor();
+        let ty = fy - fy0;
+        let y0 = fy0 as usize;
+        let y1 = (y0 + 1).min(h - 1);
+
+        let at = |x: usize, y: usize| self.h[y * w + x] as f32;
+        let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+        let bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+        top * (1.0 - ty) + bottom * ty
     }
+
+    /// Perturb the sphere-local normal `dir` by the height gradient. `scale`
+    /// multiplies the stored heights (which are interpreted in metres), `lod`
+    /// selects the central-difference step of 2^max(lod, 0) texels.
+    pub fn normal(&self, dir: Vec3, scale: f32, lod: f32) -> Vec3 {
+        const PI: f32 = std::f32::consts::PI;
+        // Physical moon radius in metres; heights are metres too.
+        const R: f32 = 1_737_400.0;
+
+        if self.width == 0 || self.height == 0 {
+            return dir;
+        }
+        let d = dir.normalize();
+        let lon = d.x.atan2(d.z);
+        let lat = d.y.clamp(-1.0, 1.0).asin();
+        let u = 0.5 + lon / (2.0 * PI);
+        let v = 0.5 - lat / PI;
+
+        let step = 2.0f32.powf(lod.max(0.0));
+        let u_step = step / self.width as f32;
+        let v_step = step / self.height as f32;
+        let east = self.sample_uv(u + u_step, v) * scale;
+        let west = self.sample_uv(u - u_step, v) * scale;
+        let north = self.sample_uv(u, v - v_step) * scale;
+        let south = self.sample_uv(u, v + v_step) * scale;
+
+        let arc_east = step * 2.0 * PI * R * lat.cos().max(1e-3) / self.width as f32;
+        let arc_north = step * PI * R / self.height as f32;
+        let slope_east = (east - west) / (2.0 * arc_east);
+        let slope_north = (north - south) / (2.0 * arc_north);
+        if slope_east == 0.0 && slope_north == 0.0 {
+            return dir;
+        }
+
+        let unit_y = Vec3::new(0.0, 1.0, 0.0);
+        let e = unit_y.cross(d);
+        let e = if e.length() > 1e-6 { e.normalize() } else { Vec3::new(1.0, 0.0, 0.0) };
+        let n = d.cross(e);
+        (d - e * slope_east - n * slope_north).normalize()
+    }
+}
+
+/// Read a `<image>.raw` height cache: magic, u32 LE width, u32 LE height, then
+/// u16 LE samples.
+fn read_raw_height(path: &std::path::Path) -> Option<HeightMap> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 16 || &data[0..8] != b"MOONHGT1" {
+        return None;
+    }
+    let width = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+    let height = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    let count = width.checked_mul(height)?;
+    let need = 16usize.checked_add(count.checked_mul(2)?)?;
+    if data.len() < need {
+        return None;
+    }
+    let mut h = Vec::with_capacity(count);
+    for chunk in data[16..need].chunks_exact(2) {
+        h.push(u16::from_le_bytes(chunk.try_into().ok()?));
+    }
+    Some(HeightMap::new(width, height, h))
+}
+
+fn write_raw_height(
+    path: &std::path::Path,
+    width: usize,
+    height: usize,
+    h: &[u16],
+) -> Result<(), String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut out = std::io::BufWriter::new(file);
+    out.write_all(b"MOONHGT1").map_err(|e| e.to_string())?;
+    out.write_all(&(width as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    out.write_all(&(height as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+    for value in h {
+        out.write_all(&value.to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
 }
 
 /// Equirectangular sphere texture. `rgb` keeps the sRGB 8-bit level 0 exactly
@@ -496,11 +626,14 @@ pub fn in_shadow(scene: &Scene, p: Vec3, light: &Light) -> bool {
     t_exit > EPS && t_enter < max_dist
 }
 
-/// Blinn-Phong lighting at a surface point.
+/// Blinn-Phong lighting at a surface point. `geo_normal` decides which side is
+/// lit and whether a light is occluded; `normal` supplies the diffuse/specular
+/// response (may be perturbed by a relief map).
 fn shade_surface(
     scene: &Scene,
     dir: Vec3,
     p: Vec3,
+    geo_normal: Vec3,
     normal: Vec3,
     albedo: Vec3,
     specular: bool,
@@ -513,6 +646,9 @@ fn shade_surface(
             LightKind::Directional { dir } => (-dir).normalize(),
             LightKind::Point { pos } => (pos - p).normalize(),
         };
+        // The geometric normal keeps the night side dark and shadow rays on the
+        // true surface; the (possibly bumped) normal only shapes the response.
+        if geo_normal.dot(toward) <= 0.0 { continue; }
         let ndotl = normal.dot(toward);
         if ndotl <= 0.0 { continue; }
         if light.casts_shadow && in_shadow(scene, p, light) { continue; }
@@ -573,34 +709,57 @@ fn shade_pixel_at(
     };
     let p = origin + dir * t;
     let normal = (p - scene.sphere_center).normalize();
-    let albedo = match &scene.texture {
-        Some(texture) => {
-            let lod = match pixel_height {
-                Some(height) if height > 0 && texture.width > 0 => {
-                    // World-space size of one pixel at this hit, stretched by the
-                    // viewing angle, over the world-space size of one texel.
-                    let pixel_world =
-                        t * 2.0 * (cam.fov_y * 0.5).tan() / height as f32 / normal.dot(-dir).max(0.2);
-                    let texel_world =
-                        2.0 * std::f32::consts::PI * scene.sphere_radius / texture.width as f32;
-                    (pixel_world / texel_world).log2()
-                }
-                _ => 0.0,
-            };
-            // Rotate the sphere-local normal by -spin about +y so the texture
-            // appears to turn with the surface.
-            let c = scene.spin.cos();
-            let s = scene.spin.sin();
-            let tex_dir = Vec3::new(
-                normal.x * c - normal.z * s,
-                normal.y,
-                normal.x * s + normal.z * c,
-            );
-            texture.sample(tex_dir, lod)
+
+    // World-space size of one pixel at this hit, stretched by the viewing angle.
+    let pixel_world = match pixel_height {
+        Some(height) if height > 0 => Some(
+            t * 2.0 * (cam.fov_y * 0.5).tan() / height as f32
+                / normal.dot(-dir).max(0.2),
+        ),
+        _ => None,
+    };
+    // Mip level for an equirectangular map of `width` texels across the sphere.
+    let lod_for = |width: usize| -> f32 {
+        match pixel_world {
+            Some(pixel_world) if width > 0 => {
+                let texel_world =
+                    2.0 * std::f32::consts::PI * scene.sphere_radius / width as f32;
+                (pixel_world / texel_world).log2()
+            }
+            _ => 0.0,
         }
+    };
+
+    // Rotate the sphere-local normal by -spin about +y so the texture and the
+    // relief map turn with the surface.
+    let c = scene.spin.cos();
+    let s = scene.spin.sin();
+    let local = Vec3::new(
+        normal.x * c - normal.z * s,
+        normal.y,
+        normal.x * s + normal.z * c,
+    );
+
+    let albedo = match &scene.texture {
+        Some(texture) => texture.sample(local, lod_for(texture.width)),
         None => scene.sphere_color,
     };
-    shade_surface(scene, dir, p, normal, albedo, true)
+
+    // Perturb the shading normal with the relief map, then rotate it back into
+    // world space by +spin. The geometric normal still governs the night side
+    // and shadow rays.
+    let shading_normal = match &scene.relief {
+        Some(relief) => {
+            let bumped = relief.normal(local, scene.relief_scale, lod_for(relief.width));
+            Vec3::new(
+                bumped.x * c + bumped.z * s,
+                bumped.y,
+                -bumped.x * s + bumped.z * c,
+            )
+        }
+        None => normal,
+    };
+    shade_surface(scene, dir, p, normal, shading_normal, albedo, true)
 }
 
 fn tonemap_gamma(c: f32) -> u8 {
