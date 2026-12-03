@@ -180,15 +180,16 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
                 let m_per_texel = std::f64::consts::TAU * 6_371_000.0 / tex.width as f64;
                 (m_per_px / m_per_texel).log2().max(0.0) as f32
             };
-            let base = scene.base.as_ref().map(|b| {
-                let c = b.sample(to_vec3(n), tex_lod(b));
-                [c.x as f64, c.y as f64, c.z as f64]
-            });
-            // Blend by pixel footprint: imagery where zoomed in, the base texture
-            // once a pixel spans kilometres. Skip the imagery lookup entirely when
-            // the base texture has fully taken over.
             let k = smoothstep(1000.0, 3000.0, m_per_px);
-            let imagery = if k >= 1.0 && base.is_some() {
+            let base_at = || {
+                let b = scene.base.as_ref()?;
+                let c = b.sample(to_vec3(n), tex_lod(b));
+                Some([c.x as f64, c.y as f64, c.z as f64])
+            };
+            // Blend by pixel footprint: imagery where zoomed in, the base texture once a pixel
+            // spans kilometres. Each source is sampled only when it carries weight, or as the
+            // fallback while a tile is still loading.
+            let imagery = if k >= 1.0 && scene.base.is_some() {
                 None
             } else {
                 scene
@@ -197,7 +198,7 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
                     .and_then(|img| img.sample(lat, lon, m_per_px))
                     .map(|c| [c[0] as f64, c[1] as f64, c[2] as f64])
             };
-            let albedo = match (imagery, base) {
+            let albedo = match (imagery, if imagery.is_none() || k > 0.0 { base_at() } else { None }) {
                 (Some(i), Some(b)) => [
                     i[0] * (1.0 - k) + b[0] * k,
                     i[1] * (1.0 - k) + b[1] * k,
