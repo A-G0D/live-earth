@@ -239,7 +239,11 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             if !scene.daylight {
                 if let Some(night) = &scene.night {
                     let c = night.sample(to_vec3(n), tex_lod(night));
-                    let gain = 1.5 * (1.0 - day) * (1.0 - day);
+                    let mut gain = 1.5 * (1.0 - day) * (1.0 - day);
+                    // the lights map is ~3 km/px: up close, light only what the imagery shows bright
+                    let near = 1.0 - smoothstep(30.0, 600.0, m_per_px);
+                    let bright = (albedo[0] + albedo[1] + albedo[2]) as f64 / 3.0;
+                    gain *= 1.0 - near + near * bright;
                     for i in 0..3 {
                         col[i] += [c.x, c.y, c.z][i] as f64 * gain;
                     }

@@ -146,3 +146,20 @@ fn tilted_view_spans_exactly_fov() {
         assert!((ang - 60.0).abs() < 0.01, "tilt {tilt}: {ang}");
     }
 }
+
+struct Grey(f32);
+impl Imagery for Grey {
+    fn sample(&self, _lat: f64, _lon: f64, _m: f64) -> Option<[f32; 3]> { Some([self.0; 3]) }
+}
+#[test] fn night_lights_follow_imagery_up_close() {
+    // The lights map is ~3 km/px; at street scale its blur must not paint dark ground.
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let shot = |g: f32| {
+        let scene = EarthScene { unix_time: t, night: Some(solid_tex(230, 180, 90)), imagery: Some(Arc::new(Grey(g))), ..EarthScene::default() };
+        px(&render_earth(&scene, &cam(-slat, slon + 180., 0.2), W, H), W / 2, H / 2)
+    };
+    let (dark, bright) = (shot(0.0), shot(0.3));
+    assert!(lum3(dark) < 30, "black ground lit by blurred lights: {dark:?}");
+    assert!(lum3(bright) > 90 && bright[0] > bright[2], "lit streets warm and visible: {bright:?}");
+}

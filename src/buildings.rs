@@ -476,6 +476,10 @@ pub fn draw_buildings(
         }
 
         let n = fp.len();
+        // dusk fade like the ground's day term; a little ambient keeps night shapes readable
+        let ns = lla_to_xyz(fp[0].0, fp[0].1, 0.0).normalize().dot(sun);
+        let t = ((ns + 0.05) / 0.15).clamp(0.0, 1.0);
+        let day = 0.06 + 0.94 * t * t * (3.0 - 2.0 * t);
         let base_km = bld.min_height_m / 1000.0;
         let top_km = bld.height_m / 1000.0;
         let bottom: Vec<DVec3> = fp
@@ -499,7 +503,7 @@ pub fn draw_buildings(
                 continue;
             }
             let normal = normal * (1.0 / len);
-            let light = 0.35 + 0.65 * normal.dot(sun).abs();
+            let light = (0.35 + 0.65 * normal.dot(sun).abs()) * day;
             let color = shade(WALL, light);
             for tri in [[a0, b0, b1], [a0, b1, a1]] {
                 let (Some(v0), Some(v1), Some(v2)) = (
@@ -527,7 +531,7 @@ pub fn draw_buildings(
             .collect();
         let roof_pts: Vec<DVec3> = top.clone();
         let roof_up = lla_to_xyz(clat, clon, 0.0).normalize();
-        let roof_light = 0.35 + 0.65 * roof_up.dot(sun).max(0.0);
+        let roof_light = (0.35 + 0.65 * roof_up.dot(sun).max(0.0)) * day;
         let roof_color = shade(ROOF, roof_light);
         for tri in ear_clip(&local) {
             let (Some(v0), Some(v1), Some(v2)) = (

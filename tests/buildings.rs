@@ -109,6 +109,22 @@ mod draw {
     }
 
     #[test]
+    fn buildings_are_dark_when_sun_is_below_horizon() {
+        let b = parse_osm(FIX).unwrap();
+        let (w, h) = (160, 120);
+        let c = cam(37.8032, -122.4182, 0.3, 30.0);
+        let up = gpui_hello::geo::lla_to_xyz(37.8032, -122.4182, 0.0).normalize();
+        let sum = |sun: DVec3| {
+            let mut buf = vec![0u8; w * h * 4];
+            draw_buildings(&mut buf, w, h, &c, &b, sun);
+            let px: Vec<u32> = buf.chunks(4).filter(|p| p[3] == 255).map(|p| p[0] as u32 + p[1] as u32 + p[2] as u32).collect();
+            px.iter().sum::<u32>() / px.len().max(1) as u32
+        };
+        let (day, night) = (sum(up), sum(-up));
+        assert!(night * 4 < day, "night {night} vs day {day}");
+    }
+
+    #[test]
     fn degenerate_footprints_do_not_panic() {
         let b = vec![
             Building { id: 1, footprint: vec![], height_m: 10.0, min_height_m: 0.0 },
