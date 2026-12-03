@@ -29,7 +29,7 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
 }
 #[test] fn standard_view_hits() {
     let s = Scene::standard(); let c = Camera::default_view();
-    assert_eq!(s.lights.len(), 5);
+    assert_eq!(s.lights.len(), 6);
     assert_eq!(hit(&s, &c, 0., 0., A), Hit::Sphere);
     assert_eq!(hit(&s, &c, 0., 0.99, A), Hit::Sky);
     assert_eq!(hit(&s, &c, 0., -0.99, A), Hit::Sky, "no floor");
@@ -85,4 +85,19 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
             if n.dot(toward) > 0. { assert!(!in_shadow(&s, p, light), "acne at n={n:?} light={}", light.name); }
         }
     }
+}
+#[test] fn no_black_patch_from_any_angle() {
+    // zero ambient, but with every light on no visible sphere pixel may be pure black (underside cap bug)
+    let s = Scene::standard();
+    assert_eq!(s.lights[5].name, "Under");
+    for yi in 0..24 { for pi in -5..=5 {
+        let mut c = Camera::default_view();
+        c.yaw = yi as f32 * 0.2618; c.pitch = pi as f32 * 0.29; c.distance = 2.6;
+        for j in 1..40 { for i in 1..40 {
+            let (u, v) = (i as f32 / 20. - 1., 1. - j as f32 / 20.);
+            if hit(&s, &c, u, v, 1.) != Hit::Sphere { continue; }
+            let p = shade_pixel(&s, &c, u, v, 1.);
+            assert!(p.x + p.y + p.z > 0.01, "black at yaw {} pitch {} u {u} v {v}", c.yaw, c.pitch);
+        }}
+    }}
 }
