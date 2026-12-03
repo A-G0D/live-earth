@@ -29,7 +29,7 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
 }
 #[test] fn standard_view_hits() {
     let s = Scene::standard(); let c = Camera::default_view();
-    assert_eq!(s.lights.len(), 6);
+    assert_eq!(s.lights.len(), 1, "moon: one point light");
     assert_eq!(hit(&s, &c, 0., 0., A), Hit::Sphere);
     assert_eq!(hit(&s, &c, 0., 0.99, A), Hit::Sky);
     assert_eq!(hit(&s, &c, 0., -0.99, A), Hit::Sky, "no floor");
@@ -66,7 +66,7 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
 }
 #[test] fn far_bright_point_light() {
     let s = Scene::standard();
-    let f = &s.lights[4];
+    let f = &s.lights[0];
     assert_eq!(f.name, "Far");
     match f.kind { LightKind::Point { pos } => assert!(pos.length() > 50.), _ => panic!("Far must be a point light") }
     assert!(f.intensity >= 2. && f.enabled);
@@ -86,18 +86,14 @@ fn lum(c: Vec3) -> f32 { c.x + c.y + c.z }
         }
     }
 }
-#[test] fn no_black_patch_from_any_angle() {
-    // zero ambient, but with every light on no visible sphere pixel may be pure black (underside cap bug)
+#[test] fn moon_material_and_night_side() {
     let s = Scene::standard();
-    assert_eq!(s.lights[5].name, "Under");
-    for yi in 0..24 { for pi in -5..=5 {
-        let mut c = Camera::default_view();
-        c.yaw = yi as f32 * 0.2618; c.pitch = pi as f32 * 0.29; c.distance = 2.6;
-        for j in 1..40 { for i in 1..40 {
-            let (u, v) = (i as f32 / 20. - 1., 1. - j as f32 / 20.);
-            if hit(&s, &c, u, v, 1.) != Hit::Sphere { continue; }
-            let p = shade_pixel(&s, &c, u, v, 1.);
-            assert!(p.x + p.y + p.z > 0.01, "black at yaw {} pitch {} u {u} v {v}", c.yaw, c.pitch);
-        }}
-    }}
+    assert_eq!(s.sphere_specular, 0., "moon is matte");
+    let g = s.sphere_color; assert!((g.x - g.y).abs() < 0.02 && (g.y - g.z).abs() < 0.02, "grey");
+    // camera on the far side from the light sees a black night side
+    let LightKind::Point { pos } = s.lights[0].kind else { panic!() };
+    let d = pos.normalize();
+    let mut c = Camera::default_view();
+    c.yaw = (-d.x).atan2(-d.z); c.pitch = (-d.y).asin(); c.distance = 4.;
+    assert_eq!(shade_pixel(&s, &c, 0., 0., 1.), Vec3::default());
 }
