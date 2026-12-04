@@ -51,3 +51,24 @@ fn nav(alt: f64) -> EarthNav { EarthNav::new(EarthCam { lat: 10., lon: 20., alt_
     n.reset();
     assert_eq!((n.cam.lat, n.cam.lon, n.cam.alt_km), (10., 20., 100.));
 }
+
+fn ground_at(c: &EarthCam, x: f64, y: f64, w: usize, h: usize) -> Option<gpui_hello::geo::DVec3> {
+    let d = c.ray(x, y, w, h);
+    gpui_hello::earth::ray_sphere(c.eye(), d, gpui_hello::geo::EARTH_RADIUS_KM).map(|t| c.eye() + d * t)
+}
+#[test] fn zoom_at_keeps_the_point_under_the_cursor() {
+    let (w, h) = (200usize, 150usize);
+    for (alt, tilt, hdg, sx, sy) in [(2000.0, 0.0, 0.0, 160.0, 40.0), (20.0, 0.0, 30.0, 20.0, 130.0), (5.0, 50.0, 300.0, 150.0, 110.0)] {
+        let mut n = EarthNav::new(EarthCam { lat: 40., lon: -100., alt_km: alt, heading_deg: hdg, tilt_deg: tilt, fov_y_deg: 60. });
+        let g0 = ground_at(&n.cam, sx, sy, w, h).unwrap();
+        n.zoom_at(0.5, sx, sy, w, h);
+        assert!((n.cam.alt_km - alt * 0.5).abs() < 1e-9 * alt);
+        let g1 = ground_at(&n.cam, sx, sy, w, h).unwrap();
+        let err = (g1 - g0).length();
+        assert!(err < alt * 0.01, "alt {alt}: cursor point drifted {err} km");
+    }
+    // cursor off the globe (space): plain zoom, camera centre unchanged
+    let mut n = EarthNav::new(EarthCam { lat: 40., lon: -100., alt_km: 30000., heading_deg: 0., tilt_deg: 0., fov_y_deg: 60. });
+    n.zoom_at(0.5, 1.0, 1.0, w, h);
+    assert!((n.cam.lat - 40.).abs() < 1e-9 && (n.cam.lon + 100.).abs() < 1e-9);
+}

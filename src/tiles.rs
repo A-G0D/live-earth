@@ -34,6 +34,34 @@ const S: usize = 256;
 const TILE_BYTES: usize = S * S * 3;
 const PENDING_CAP: usize = 1024;
 
+/// Esri answers out-of-coverage z20 requests with HTTP 200 and a flat light-grey
+/// "Map data not yet available" image. Detect it so it is never cached or
+/// fetched twice. True when >= 85% of pixels sit within 8 levels of one grey
+/// in 180..=230 and the channels are within 6 of each other.
+fn is_placeholder(rgb: &[u8]) -> bool {
+    // shortcut: a real flat-grey z20 roof could trip it; the cost is only that
+    // this one tile is remembered as absent and the ancestor stays on screen.
+    let n = rgb.len() / 3;
+    if n == 0 {
+        return false;
+    }
+    let mut hist = [0u32; 256];
+    for p in rgb.chunks_exact(3) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if r.max(g).max(b) - r.min(g).min(b) <= 6 {
+            hist[r as usize] += 1;
+        }
+    }
+    let need = (n as u64 * 85).div_ceil(100); // 85%, rounded up
+    (180..=230u32).any(|c| {
+        let win: u64 = hist[c.saturating_sub(8) as usize..=(c + 8).min(255) as usize]
+            .iter()
+            .map(|&v| v as u64)
+            .sum();
+        win >= need
+    })
+}
+
 /// Replace `{z}`, `{x}` and `{y}` in a tile URL template.
 pub fn tile_url(template: &str, z: u32, x: u32, y: u32) -> String {
     template
@@ -98,6 +126,10 @@ pub struct TileCache {
     max_tiles: usize,
     tiles: RwLock<TileMap>,
     requests: Mutex<Requests>,
+    /// Tiles the server has no imagery for (placeholder or HTTP error). Never
+    /// requested again; mirrored to an empty `dir/z/x/y.none` marker so the
+    /// knowledge survives a restart.
+    absent: Mutex<HashSet<(u32, u32, u32)>>,
     stamp: AtomicU64,
 }
 
@@ -110,6 +142,7 @@ impl TileCache {
             max_tiles,
             tiles: RwLock::new(TileMap::default()),
             requests: Mutex::new(Requests::default()),
+            absent: Mutex::new(HashSet::new()),
             stamp: AtomicU64::new(0),
         }
     }
@@ -119,6 +152,28 @@ impl TileCache {
             .join(z.to_string())
             .join(x.to_string())
             .join(format!("{y}.{ext}"))
+    }
+
+    /// Remember that `key` has no imagery, on disk and in memory.
+    fn mark_absent(&self, z: u32, x: u32, y: u32) {
+        self.absent.lock().unwrap().insert((z, x, y));
+        let path = self.path(z, x, y, "none");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, []);
+    }
+
+    /// True if `key` is known to be absent, in memory or via its `.none` marker.
+    fn known_absent(&self, key: (u32, u32, u32)) -> bool {
+        if self.absent.lock().unwrap().contains(&key) {
+            return true;
+        }
+        if !self.path(key.0, key.1, key.2, "none").exists() {
+            return false;
+        }
+        self.absent.lock().unwrap().insert(key);
+        true
     }
 
     /// Store a 256x256 RGB8 tile, bumping its LRU stamp and evicting if needed.
@@ -184,8 +239,9 @@ impl TileCache {
 
         let tiles = self.tiles.read().unwrap();
         let mut req = self.requests.lock().unwrap();
+        let absent = self.absent.lock().unwrap();
         for (_, key) in ring {
-            if tiles.contains_key(&key) {
+            if tiles.contains_key(&key) || absent.contains(&key) {
                 continue;
             }
             if req.pending.len() >= PENDING_CAP {
@@ -233,7 +289,8 @@ impl TileCache {
             last.set(slots);
             false
         });
-        if known {
+        // Checked after the per-thread dedupe: it locks and stats the disk.
+        if known || self.known_absent(key) {
             return;
         }
         let mut req = self.requests.lock().unwrap();
@@ -261,6 +318,10 @@ impl TileCache {
     /// Write a JPEG to `dir/z/x/y.jpg`, then decode and cache it.
     pub fn store_bytes(&self, z: u32, x: u32, y: u32, bytes: &[u8]) -> Result<(), String> {
         let rgb = Self::decode(bytes)?;
+        if is_placeholder(&rgb) {
+            self.mark_absent(z, x, y);
+            return Err("placeholder tile".into());
+        }
         let path = self.path(z, x, y, "jpg");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -272,12 +333,21 @@ impl TileCache {
 
     /// Decode `dir/z/x/y.jpg` if present and cache it.
     pub fn load_disk(&self, z: u32, x: u32, y: u32) -> bool {
+        // Known absent: nothing to load, and nothing to fetch.
+        if self.known_absent((z, x, y)) {
+            return true;
+        }
         let Ok(bytes) = std::fs::read(self.path(z, x, y, "jpg")) else {
             return false;
         };
         let Ok(rgb) = Self::decode(&bytes) else {
             return false;
         };
+        if is_placeholder(&rgb) {
+            self.mark_absent(z, x, y);
+            let _ = std::fs::remove_file(self.path(z, x, y, "jpg"));
+            return true;
+        }
         self.insert(z, x, y, rgb);
         true
     }
@@ -407,6 +477,10 @@ pub fn spawn_fetcher(cache: Arc<TileCache>, user_agent: &str) -> std::thread::Jo
                     }
                 } else {
                     let _ = std::fs::remove_file(&part);
+                    if !downloaded && z >= 20 {
+                        // curl --fail left no output: the server has no tile there.
+                        cache.mark_absent(z, x, y);
+                    }
                 }
             }
         }

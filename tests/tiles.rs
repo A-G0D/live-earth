@@ -96,3 +96,30 @@ fn hammer(caches: &[&TileCache]) -> f64 {
     let two = hammer(&[&a, &b]);
     assert!(two < 2.0 * one, "two caches {two:.3}s vs one {one:.3}s");
 }
+
+#[test] fn esri_placeholder_tile_falls_back_and_is_not_refetched() {
+    let ph = std::fs::read("tests/data/esri_placeholder.jpg").unwrap(); // "Map data not yet available"
+    let real = std::fs::read("tests/data/esri_z20_sf.jpg").unwrap();
+    let dir = tmp("ph");
+    let c = TileCache::new(dir.clone(), "x/{z}/{y}/{x}", 20, 64);
+    let (lat, lon) = (37.8080, -122.4177);
+    let (x, y) = gpui_hello::geo::tile_xy(lat, lon, 20);
+    let key = (20u32, x as u32, y as u32);
+    let (px, py) = gpui_hello::geo::tile_xy(lat, lon, 19);
+    c.insert(19, px as u32, py as u32, solid(255, 0, 0));
+    assert!(c.store_bytes(key.0, key.1, key.2, &ph).is_err(), "placeholder rejected");
+    let p = c.sample(lat, lon, 0.05).expect("falls back to z19");
+    assert!(p[0] > 0.9 && p[1] < 0.1, "{p:?}");
+    let _ = c.take_wanted();
+    let _ = c.sample(-45.0, 90.0, 0.05); // a different miss, so the per-thread last-miss memo moves on
+    let _ = c.sample(lat, lon, 0.05);
+    assert!(!c.take_wanted().contains(&key), "known-absent tile is not requested again");
+    let c2 = TileCache::new(dir, "x/{z}/{y}/{x}", 20, 64);
+    let _ = c2.sample(lat, lon, 0.05);
+    assert!(!c2.take_wanted().contains(&key), "absence survives a restart");
+    // real z20 imagery still loads
+    let c3 = TileCache::new(tmp("z20"), "x/{z}/{y}/{x}", 20, 64);
+    c3.store_bytes(key.0, key.1, key.2, &real).expect("real tile accepted");
+    let q = c3.sample(lat, lon, 0.05).unwrap();
+    assert!(q != [0.0; 3]);
+}

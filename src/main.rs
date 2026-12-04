@@ -105,6 +105,8 @@ struct Viewer {
     marker_px: (usize, usize),
     /// Physical pixel size of the window at that render.
     frame_px: (f64, f64),
+    /// Last pointer position in device pixels; zoom anchors here.
+    cursor: (f64, f64),
     down: Option<Point<Pixels>>,
     dragged: bool,
     /// Requests to the background Panoramax fetcher: `(lat, lon)` to look up.
@@ -135,8 +137,16 @@ struct Viewer {
 }
 
 impl Viewer {
+    /// Zoom toward the ground under the pointer.
+    fn zoom_cursor(&mut self, f: f64, window: &Window) {
+        let s = f64::from(window.scale_factor());
+        let vp = window.viewport_size();
+        let (w, h) = (f64::from(vp.width) * s, f64::from(vp.height) * s);
+        self.nav.zoom_at(f, self.cursor.0, self.cursor.1, w as usize, h as usize);
+    }
+
     fn new(cx: &mut Context<Self>) -> Self {
-        let tiles = Arc::new(TileCache::new("assets/tiles/esri".into(), ESRI, 19, 6000));
+        let tiles = Arc::new(TileCache::new("assets/tiles/esri".into(), ESRI, 20, 6000));
         spawn_fetcher(tiles.clone(), "gpui-hello-globe/0.1");
         let night_tiles = Arc::new(TileCache::new(
             "assets/tiles/blackmarble".into(),
@@ -241,6 +251,7 @@ impl Viewer {
             marker_src: Vec::new(),
             marker_px: (1, 1),
             frame_px: (1.0, 1.0),
+            cursor: (0.0, 0.0),
             down: None,
             dragged: false,
             pano_req,
@@ -525,9 +536,9 @@ impl Render for Viewer {
                 let mpp = self.nav.cam.alt_km * 1000.0 * 2.0
                     * (self.nav.cam.fov_y_deg.to_radians() / 2.0).tan()
                     / rh as f64;
-                let z = gpui_hello::tiles::zoom_for(mpp, self.nav.cam.lat, 19);
-                self.tiles.prefetch(lat, lon, (z + 1).min(19), 2);
-                self.tiles.prefetch(lat, lon, (z + 2).min(19), 1);
+                let z = gpui_hello::tiles::zoom_for(mpp, self.nav.cam.lat, 20);
+                self.tiles.prefetch(lat, lon, (z + 1).min(20), 2);
+                self.tiles.prefetch(lat, lon, (z + 2).min(20), 1);
                 self.scene.lod_h = h;
                 let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
                 if self.nav.cam.alt_km < 3.0 {
@@ -618,7 +629,8 @@ impl Render for Viewer {
                         return;
                     }
                     if m.platform || m.control {
-                        this.nav.zoom((-f64::from(d.y) * 0.01).exp());
+                        this.cursor = (f64::from(event.position.x) * s, f64::from(event.position.y) * s);
+                        this.zoom_cursor((-f64::from(d.y) * 0.01).exp(), window);
                     } else if m.shift {
                         this.nav.tilt(f64::from(d.y) * 0.2);
                     } else if m.alt {
@@ -634,11 +646,13 @@ impl Render for Viewer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(
-                    |this: &mut Self, event: &MouseDownEvent, _window: &mut Window, cx| {
+                    |this: &mut Self, event: &MouseDownEvent, window: &mut Window, cx| {
                         if this.street.is_some() {
                             this.drag = Some((event.position, false));
                         } else if event.click_count == 2 {
-                            this.nav.zoom(0.5);
+                            let s = f64::from(window.scale_factor());
+                            this.cursor = (f64::from(event.position.x) * s, f64::from(event.position.y) * s);
+                            this.zoom_cursor(0.5, window);
                         } else {
                             this.drag = Some((event.position, false));
                             this.down = Some(event.position);
@@ -691,6 +705,8 @@ impl Render for Viewer {
             .on_mouse_move(
                 cx.listener(
                     |this: &mut Self, event: &MouseMoveEvent, window: &mut Window, cx| {
+                        let sf = f64::from(window.scale_factor());
+                        this.cursor = (f64::from(event.position.x) * sf, f64::from(event.position.y) * sf);
                         if let Some(d) = this.down {
                             let s = f64::from(window.scale_factor());
                             let dx = f64::from((event.position - d).x) * s;
@@ -863,7 +879,9 @@ fn main() {
                                                     if view.street.is_some() {
                                                         view.sv_zoom(1.0 / (1.0 + f64::from(m)));
                                                     } else {
-                                                        view.nav.zoom(1.0 / (1.0 + f64::from(m)))
+                                                        let (w, h) = view.frame_px;
+                                                        let (x, y) = view.cursor;
+                                                        view.nav.zoom_at(1.0 / (1.0 + f64::from(m)), x, y, w as usize, h as usize)
                                                     }
                                                 }
                                                 Gesture::Rotate(deg) => {

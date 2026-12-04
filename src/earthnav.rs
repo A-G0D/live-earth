@@ -1,7 +1,7 @@
 //! Camera navigation over the globe: zoom, pan, rotate, tilt.
 
-use crate::earth::EarthCam;
-use crate::geo::EARTH_RADIUS_KM;
+use crate::earth::{ray_sphere, EarthCam};
+use crate::geo::{lla_to_xyz, xyz_to_ll, DVec3, EARTH_RADIUS_KM};
 
 pub const MIN_ALT_KM: f64 = 0.03;
 pub const MAX_ALT_KM: f64 = 60000.0;
@@ -29,6 +29,36 @@ impl EarthNav {
 
     pub fn zoom(&mut self, f: f64) {
         self.cam.alt_km = (self.cam.alt_km * f).clamp(MIN_ALT_KM, MAX_ALT_KM);
+    }
+
+    /// Zoom toward the ground point under pixel `(sx, sy)` instead of the
+    /// screen centre. Forces are relative like `zoom`.
+    pub fn zoom_at(&mut self, f: f64, sx: f64, sy: f64, w: usize, h: usize) {
+        let eye = self.cam.eye();
+        let d = self.cam.ray(sx, sy, w, h);
+        let Some(g0) = ray_sphere(eye, d, EARTH_RADIUS_KM).map(|t| eye + d * t) else {
+            // Cursor is on space: nothing to anchor, zoom about the centre.
+            self.zoom(f);
+            return;
+        };
+        let target = g0.normalize();
+        self.zoom(f);
+        // Rotating the camera centre maps the whole local frame (eye, forward,
+        // right, up) by the same rotation, so one pass is nearly exact; repeat
+        // for tilted views where the mapping is only approximate.
+        for _ in 0..3 {
+            let eye = self.cam.eye();
+            let d = self.cam.ray(sx, sy, w, h);
+            let Some(t) = ray_sphere(eye, d, EARTH_RADIUS_KM) else {
+                break;
+            };
+            let away = (eye + d * t).normalize();
+            let centre = lla_to_xyz(self.cam.lat, self.cam.lon, 0.0).normalize();
+            let moved = rotate_between(centre, away, target);
+            let (lat, lon) = xyz_to_ll(moved);
+            self.cam.lat = lat.clamp(-89.9, 89.9);
+            self.cam.lon = lon;
+        }
     }
 
     /// Drag grabs the ground: dy>0 toward screen-up, dx>0 toward screen-left.
@@ -62,4 +92,15 @@ impl EarthNav {
     pub fn tilt(&mut self, deg: f64) {
         self.cam.tilt_deg = (self.cam.tilt_deg + deg).clamp(0.0, MAX_TILT_DEG);
     }
+}
+
+/// Rotate `v` by the rotation that carries unit vector `a` onto unit vector `b` (Rodrigues).
+fn rotate_between(v: DVec3, a: DVec3, b: DVec3) -> DVec3 {
+    let k = a.cross(b);
+    let (s, c) = (k.length(), a.dot(b));
+    if s < 1e-12 {
+        return v;
+    }
+    let k = k * (1.0 / s);
+    v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c))
 }
