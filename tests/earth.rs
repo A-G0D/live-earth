@@ -151,17 +151,23 @@ struct Grey(f32);
 impl Imagery for Grey {
     fn sample(&self, _lat: f64, _lon: f64, _m: f64) -> Option<[f32; 3]> { Some([self.0; 3]) }
 }
-#[test] fn night_lights_follow_imagery_up_close() {
-    // The lights map is ~3 km/px; at street scale its blur must not paint dark ground.
+#[test] fn night_lights_leave_no_tint_up_close() {
+    // The finest lights data is ~600 m/px; magnified past ~4x it smears an orange
+    // haze over the imagery, so below ~150 m/px the lights fade out entirely.
     let t = 1782043200.;
     let (slat, slon) = xyz_to_ll(sun_dir(t));
-    let shot = |g: f32| {
-        let scene = EarthScene { unix_time: t, night: Some(solid_tex(230, 180, 90)), imagery: Some(Arc::new(Grey(g))), ..EarthScene::default() };
-        px(&render_earth(&scene, &cam(-slat, slon + 180., 0.2), W, H), W / 2, H / 2)
-    };
-    let (dark, bright) = (shot(0.0), shot(0.3));
-    assert!(lum3(dark) < 30, "black ground lit by blurred lights: {dark:?}");
-    assert!(lum3(bright) > 90 && bright[0] > bright[2], "lit streets warm and visible: {bright:?}");
+    for alt in [0.2, 1.5, 15.0] { // ~2, ~14 and ~144 m/px on this 120 px frame
+        let shot = |night| {
+            let scene = EarthScene { unix_time: t, night, imagery: Some(Arc::new(Grey(0.3))), ..EarthScene::default() };
+            px(&render_earth(&scene, &cam(-slat, slon + 180., alt), W, H), W / 2, H / 2)
+        };
+        let (lit, plain) = (shot(Some(solid_tex(230, 180, 90))), shot(None));
+        for i in 0..3 { assert!((lit[i] as i32 - plain[i] as i32).abs() <= 3, "alt {alt}: tint {lit:?} vs {plain:?}"); }
+    }
+    // regional view (~110 m/px on a 2000 px tall frame at 300 km) still shows the lights
+    let scene = EarthScene { unix_time: t, night: Some(solid_tex(230, 180, 90)), ..EarthScene::default() };
+    let p = px(&render_earth(&scene, &cam(-slat, slon + 180., 300.), W, H), W / 2, H / 2);
+    assert!(p[0] > 60 && p[0] > p[2], "regional lights visible: {p:?}");
 }
 
 #[test] fn half_res_frame_keeps_full_res_imagery_detail() {

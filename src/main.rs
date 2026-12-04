@@ -3,7 +3,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, img, prelude::*, px, rgb, size, App, Application, Bounds, Context, FocusHandle,
+    div, img, prelude::*, px, rgb, rgba, size, App, Application, Bounds, Context, FocusHandle,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point,
     Pixels, Render, RenderImage, ScrollWheelEvent, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
@@ -25,9 +25,6 @@ use gpui_hello::{
 
 const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 const GIBS_NIGHT: &str = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png";
-const HINTS: &str = "drag pan · scroll pan · cmd/ctrl+scroll or pinch zoom · rotate gesture · \
-shift+scroll tilt · alt+scroll rotate · right-drag rotate/tilt · double-click or smart zoom · \
-r reset · d daylight · p planes · s satellites · click a marker to inspect";
 /// Asset ids sent over the loader channel.
 const BASE: u8 = 0;
 const NIGHT: u8 = 1;
@@ -491,44 +488,18 @@ impl Render for Viewer {
             self.dirty = false;
         }
 
-        let cam = &self.nav.cam;
-        let overlay = div()
+        let mut overlay = div()
             .absolute()
-            .top(px(8.))
+            .bottom(px(6.))
             .left(px(8.))
             .px(px(8.))
             .py(px(6.))
             .max_w(px(560.))
-            .text_color(rgb(0xffffff))
-            .text_sm()
+            .text_color(rgba(0xffffff99))
+            .text_xs()
             .flex()
-            .flex_col()
-            .child(self.base_status.clone())
-            .child(self.night_status.clone())
-            .child(self.stars_status.clone())
-            .child(format!(
-                "alt {:.2} km  lat {:.4} lon {:.4}  hdg {:.0} tilt {:.0}",
-                cam.alt_km, cam.lat, cam.lon, cam.heading_deg, cam.tilt_deg
-            ))
-            .child(format!("tiles {} cached", self.tiles.len()))
-            .child(format!(
-                "planes {} (OpenSky/adsb.lol)",
-                self.planes.len()
-            ))
-            .child(format!(
-                "satellites {} (CelesTrak)",
-                self.sats.as_ref().map_or(0, |s| s.len())
-            ))
-            .child(format!(
-                "d: daylight {} · p: planes {} · s: satellites {}",
-                if self.scene.daylight { "on" } else { "off" },
-                if self.show_planes { "on" } else { "off" },
-                if self.show_sats { "on" } else { "off" }
-            ))
-            .child(format!("{:.1} ms/frame", self.frame_ms))
-            .child(HINTS);
+            .flex_col();
 
-        let mut overlay = overlay;
         if let Some((pano, _)) = &self.street {
             overlay = overlay.child(format!(
                 "Street view · Panoramax (CC-BY-SA) · {} · scroll out or Esc to exit",

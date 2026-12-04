@@ -265,11 +265,10 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
                     (None, None) => [0.0; 3],
                 };
                 if tex.is_some() || tile.is_some() {
+                    // The finest lights data is ~600 m/px; magnified further it smears an orange
+                    // haze over the ground colour, so fade the lights out (gone at 150 m/px, ~4x magnified).
                     let mut gain = 1.5 * (1.0 - day) * (1.0 - day);
-                    // the lights map is ~3 km/px: up close, light only what the imagery shows bright
-                    let near = 1.0 - smoothstep(30.0, 600.0, m_per_px);
-                    let bright = 0.4 * (albedo[0] + albedo[1] + albedo[2]) as f64 / 3.0;
-                    gain *= 1.0 - near + near * bright;
+                    gain *= smoothstep(150.0, 500.0, m_per_px);
                     for i in 0..3 {
                         col[i] += c[i] * gain;
                     }
