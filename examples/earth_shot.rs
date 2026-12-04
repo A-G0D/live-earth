@@ -88,7 +88,7 @@ fn live_view(
     }
 
     let cam = EarthCam { lat: 30., lon: -40., alt_km: 22000., heading_deg: 0., tilt_deg: 0., fov_y_deg: 40. };
-    let scene = EarthScene { unix_time: t, base, night, daylight, stars, imagery: Some(tiles), star_gain: 1.0, lod_h: 0 };
+    let scene = EarthScene { unix_time: t, base, night, night_tiles: None, daylight, stars, imagery: Some(tiles), star_gain: 1.0, lod_h: 0 };
     let mut buf = render_earth(&scene, &cam, w, h);
     let drawn = markers::draw_markers(&mut buf, w, h, &cam, &markers);
     save("live", &buf, w, h);
@@ -116,7 +116,7 @@ fn main() {
         ("tilt", EarthCam { lat: 37.76, lon: -122.42, alt_km: 3., heading_deg: 20., tilt_deg: 65., fov_y_deg: 50. }),
     ];
     for (name, cam) in views {
-        let scene = EarthScene { unix_time: t, base: base.clone(), night: night.clone(), daylight, stars: stars.clone(), imagery: Some(tiles.clone()), star_gain: 1.0, lod_h: 0 };
+        let scene = EarthScene { unix_time: t, base: base.clone(), night: night.clone(), night_tiles: None, daylight, stars: stars.clone(), imagery: Some(tiles.clone()), star_gain: 1.0, lod_h: 0 };
         // fetch the tiles this view asks for (a few rounds, newest zoom first)
         for _ in 0..8 {
             let _ = render_earth(&scene, &cam, w, h);

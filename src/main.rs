@@ -24,6 +24,7 @@ use gpui_hello::{
 };
 
 const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+const GIBS_NIGHT: &str = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png";
 const HINTS: &str = "drag pan · scroll pan · cmd/ctrl+scroll or pinch zoom · rotate gesture · \
 shift+scroll tilt · alt+scroll rotate · right-drag rotate/tilt · double-click or smart zoom · \
 r reset · d daylight · p planes · s satellites · click a marker to inspect";
@@ -69,6 +70,8 @@ struct Viewer {
     nav: EarthNav,
     scene: EarthScene,
     tiles: Arc<TileCache>,
+    /// Fine NASA GIBS night-lights tiles, used up close on the night side.
+    night_tiles: Arc<TileCache>,
     image: Option<Arc<RenderImage>>,
     dirty: bool,
     last_size: (usize, usize),
@@ -131,6 +134,13 @@ impl Viewer {
     fn new(cx: &mut Context<Self>) -> Self {
         let tiles = Arc::new(TileCache::new("assets/tiles/esri".into(), ESRI, 19, 6000));
         spawn_fetcher(tiles.clone(), "gpui-hello-globe/0.1");
+        let night_tiles = Arc::new(TileCache::new(
+            "assets/tiles/blackmarble".into(),
+            GIBS_NIGHT,
+            8,
+            1500,
+        ));
+        spawn_fetcher(night_tiles.clone(), "gpui-hello-globe/0.1");
 
         let (tx, asset_rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -173,6 +183,7 @@ impl Viewer {
             ..Default::default()
         };
         scene.imagery = Some(tiles.clone());
+        scene.night_tiles = Some(night_tiles.clone());
         // Labels: a missing file just means no labels of that kind.
         let mut labels = std::fs::read_to_string("assets/labels/countries.geojson")
             .map(|s| gpui_hello::labels::parse_countries(&s))
@@ -186,6 +197,7 @@ impl Viewer {
             nav: EarthNav::new(home_cam()),
             scene,
             tiles,
+            night_tiles,
             image: None,
             dirty: true,
             last_size: (0, 0),
@@ -523,7 +535,7 @@ impl Render for Viewer {
         if let Some(sel) = self.selection_text() {
             overlay = overlay.child(sel);
         }
-        let attribution = "Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA Blue/Black Marble · OpenSky Network · adsb.lol (ODbL) · CelesTrak";
+        let attribution = "Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA GIBS · NASA Blue/Black Marble · OpenSky Network · adsb.lol (ODbL) · CelesTrak";
         let attribution = if self.street.is_none()
             && self.nav.cam.alt_km < 3.0
             && !attribution.contains("OpenStreetMap")
@@ -785,7 +797,7 @@ fn main() {
                                             got = true;
                                         }
                                         // Tiles land in the cache from the fetcher thread.
-                                        let n = view.tiles.len();
+                                        let n = view.tiles.len() + view.night_tiles.len();
                                         if n != view.last_tiles_len {
                                             view.last_tiles_len = n;
                                             got = true;

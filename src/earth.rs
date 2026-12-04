@@ -134,6 +134,8 @@ pub struct EarthScene {
     pub imagery: Option<Arc<dyn Imagery>>,
     /// City-lights map (equirectangular linear RGB), shown on the night side.
     pub night: Option<Arc<Texture>>,
+    /// Fine night-lights tiles (~600 m/px), used up close instead of the coarse lights map.
+    pub night_tiles: Option<Arc<dyn Imagery>>,
     /// Light the whole globe as if the sun were overhead, ignoring the real sun.
     pub daylight: bool,
     pub star_gain: f32,
@@ -240,15 +242,36 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
                 col[i] += SKY[i] * scatter + [1.0, 0.95, 0.85][i] * spec;
             }
             if !scene.daylight {
-                if let Some(night) = &scene.night {
+                let tex = scene.night.as_ref().map(|night| {
                     let c = night.sample(to_vec3(n), tex_lod(night));
+                    [c.x as f64, c.y as f64, c.z as f64]
+                });
+                // The whole-globe map is ~3 km/px; fine tiles (NASA GIBS Black Marble,
+                // ~600 m/px) take over below 3 km/px so close-ups are not blocky.
+                let tile = if m_per_px < 3000.0 {
+                    scene.night_tiles.as_ref().and_then(|t| t.sample(lat, lon, m_per_px)).map(|c| {
+                        [c[0] as f64, c[1] as f64, c[2] as f64]
+                    })
+                } else {
+                    None
+                };
+                let c = match (tex, tile) {
+                    (Some(t), Some(ft)) => {
+                        let m = 1.0 - smoothstep(1500.0, 3000.0, m_per_px);
+                        [t[0] * (1.0 - m) + ft[0] * m, t[1] * (1.0 - m) + ft[1] * m, t[2] * (1.0 - m) + ft[2] * m]
+                    }
+                    (Some(t), None) => t,
+                    (None, Some(ft)) => ft,
+                    (None, None) => [0.0; 3],
+                };
+                if tex.is_some() || tile.is_some() {
                     let mut gain = 1.5 * (1.0 - day) * (1.0 - day);
                     // the lights map is ~3 km/px: up close, light only what the imagery shows bright
                     let near = 1.0 - smoothstep(30.0, 600.0, m_per_px);
                     let bright = 0.4 * (albedo[0] + albedo[1] + albedo[2]) as f64 / 3.0;
                     gain *= 1.0 - near + near * bright;
                     for i in 0..3 {
-                        col[i] += [c.x, c.y, c.z][i] as f64 * gain;
+                        col[i] += c[i] * gain;
                     }
                 }
             }

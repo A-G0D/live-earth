@@ -180,3 +180,15 @@ impl Imagery for Grey {
     let half = run(100, 200);
     assert!((half / full - 1.0).abs() < 0.05, "full {full} half {half}");
 }
+
+#[test] fn fine_night_tiles_replace_coarse_lights_map_up_close() {
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let blue = solid_tex(20, 40, 230);
+    let red: Arc<dyn Imagery> = Arc::new(Red(Mutex::new(vec![])));
+    let scene = EarthScene { unix_time: t, night: Some(blue.clone()), night_tiles: Some(red), ..EarthScene::default() };
+    let close = px(&render_earth(&scene, &cam(-slat, slon + 180., 50.), W, H), W / 2, H / 2);
+    assert!(close[0] > 40 && close[0] > 2 * close[2], "close: tiles win {close:?}");
+    let far = px(&render_earth(&scene, &cam(-slat, slon + 180., 20000.), W, H), W / 2, H / 2);
+    assert!(far[2] > 40 && far[2] > 2 * far[0], "far: whole-globe map {far:?}");
+}
