@@ -64,13 +64,30 @@ struct Requests {
     pending: HashSet<(u32, u32, u32)>,
 }
 
+/// A thread's remembered lookup: the id it was made for, the tile actually
+/// used, and its pixels.
+type Hit = ((usize, u64, (u32, u32, u32)), (u32, u32, u32), Arc<Entry>);
+
+/// Slot in `slots` belonging to the cache matched by `is_cache`, else a free
+/// one, else slot 0. A few slots per thread keep two caches sampled in turn
+/// (imagery, night lights) from evicting each other.
+fn slot_for<T>(slots: &[Option<T>; 4], is_cache: impl Fn(&T) -> bool) -> usize {
+    if let Some(i) = slots.iter().position(|s| s.as_ref().map_or(false, &is_cache)) {
+        return i;
+    }
+    slots.iter().position(|s| s.is_none()).unwrap_or(0)
+}
+
 thread_local! {
-    /// The last tile this thread found missing. Repeated misses for the same
-    /// key skip the `requests` lock (at most one lock per tile per thread
-    /// until another miss replaces it).
+    /// Per-thread last lookup, one slot per recently sampled `TileCache`, keyed
+    /// by the cache's address. The stamp in the id invalidates it as soon as
+    /// that cache changes.
     /// (cache addr, stamp, wanted key) -> loaded tile used for it.
-    static LAST_HIT: std::cell::RefCell<Option<((usize, u64, (u32, u32, u32)), (u32, u32, u32), Arc<Entry>)>> = const { std::cell::RefCell::new(None) };
-    static LAST_MISS: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
+    static LAST_HIT: std::cell::RefCell<[Option<Hit>; 4]> = const { std::cell::RefCell::new([None, None, None, None]) };
+    /// Per-thread last missed tile, one slot per cache. Repeated misses for the
+    /// same key skip the `requests` lock (at most one lock per tile per thread
+    /// until another miss replaces it).
+    static LAST_MISS: Cell<[Option<(usize, (u32, u32, u32))>; 4]> = const { Cell::new([None, None, None, None]) };
 }
 
 /// Thread-safe LRU cache of 256x256 RGB tiles, keyed by `(z, x, y)`.
@@ -205,10 +222,20 @@ impl TileCache {
     }
 
     fn request_missing(&self, key: (u32, u32, u32)) {
-        if LAST_MISS.with(|last| last.get() == Some(key)) {
+        let cache = self as *const Self as usize;
+        let known = LAST_MISS.with(|last| {
+            let mut slots = last.get();
+            if slots.iter().any(|s| matches!(s, Some((a, k)) if *a == cache && *k == key)) {
+                return true;
+            }
+            let i = slot_for(&slots, |s| s.0 == cache);
+            slots[i] = Some((cache, key));
+            last.set(slots);
+            false
+        });
+        if known {
             return;
         }
-        LAST_MISS.with(|last| last.set(Some(key)));
         let mut req = self.requests.lock().unwrap();
         if req.pending.len() < PENDING_CAP && req.pending.insert(key) {
             req.wanted.push(key);
@@ -278,13 +305,27 @@ impl Imagery for TileCache {
         // so a thread's last lookup stays valid while it is unchanged: no shared lock per pixel.
         let id = (self as *const Self as usize, self.stamp.load(Ordering::Relaxed), want);
         let (hit, entry) = LAST_HIT.with(|c| {
-            if let Some((cid, hit, e)) = &*c.borrow() {
-                if *cid == id {
-                    return Some((*hit, e.clone()));
+            {
+                let slots = c.borrow();
+                for (cid, hit, e) in slots.iter().flatten() {
+                    if *cid == id {
+                        return Some((*hit, e.clone()));
+                    }
                 }
             }
             let found = self.lookup(want, fx, fy);
-            *c.borrow_mut() = found.as_ref().map(|(k, e)| (id, *k, e.clone()));
+            let mut slots = c.borrow_mut();
+            match &found {
+                Some((k, e)) => {
+                    let i = slot_for(&slots, |s| s.0.0 == id.0);
+                    slots[i] = Some((id, *k, e.clone()));
+                }
+                None => {
+                    if let Some(i) = slots.iter().position(|s| s.as_ref().map_or(false, |s| s.0.0 == id.0)) {
+                        slots[i] = None;
+                    }
+                }
+            }
             found
         })?;
         let scale = (1u64 << (z - hit.0)) as f64;

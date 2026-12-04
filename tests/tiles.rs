@@ -69,3 +69,30 @@ fn prefetch_queues_ring_center_last_and_dedupes() {
     assert!(c.take_wanted().is_empty(), "beyond max zoom");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Render threads sample the imagery and the night-lights caches in turn for every pixel.
+// Interleaving two caches must not defeat the per-thread hit/miss shortcuts and send
+// every sample through the shared locks.
+fn hammer(caches: &[&TileCache]) -> f64 {
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for t in 0..8 {
+            s.spawn(move || {
+                for i in 0..60_000 {
+                    let (lat, lon) = (30.0 + (t * 60_000 + i) as f64 * 1e-7, -95.0);
+                    for c in caches { std::hint::black_box(c.sample(lat, lon, 5.0)); }
+                }
+            });
+        }
+    });
+    t0.elapsed().as_secs_f64()
+}
+#[test] fn two_caches_interleaved_stay_as_fast_as_one() {
+    let (a, b) = (TileCache::new(tmp("ia"), "x", 19, 64), TileCache::new(tmp("ib"), "x", 19, 64));
+    a.insert(0, 0, 0, solid(255, 0, 0));
+    b.insert(0, 0, 0, solid(0, 0, 255));
+    hammer(&[&a, &a]);
+    let one = hammer(&[&a, &a]);
+    let two = hammer(&[&a, &b]);
+    assert!(two < 2.0 * one, "two caches {two:.3}s vs one {one:.3}s");
+}
