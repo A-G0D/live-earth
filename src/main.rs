@@ -191,6 +191,9 @@ impl Viewer {
         if let Ok(s) = std::fs::read_to_string("assets/labels/places.geojson") {
             labels.extend(gpui_hello::labels::parse_places(&s));
         }
+        if let Ok(s) = std::fs::read_to_string("assets/labels/cities500.txt") {
+            labels.extend(gpui_hello::labels::parse_geonames(&s));
+        }
         let base_labels = labels.len();
         let now = Instant::now();
         Self {

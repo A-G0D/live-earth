@@ -77,3 +77,46 @@ fn parses_named_streets_from_osm_map_json() {
     assert!(pick(&all, 10.0).iter().all(|&i| all[i].kind != LabelKind::Street));
     assert!(pick(&all, 17.0).iter().any(|&i| all[i].kind == LabelKind::Street));
 }
+
+#[test]
+fn geonames_adds_small_towns_that_appear_only_close_in() {
+    let g = gpui_hello::labels::parse_geonames(&std::fs::read_to_string("tests/data/geonames_sample.txt").unwrap());
+    assert_eq!(g.len(), 47);
+    let alb = g.iter().find(|l| l.name == "Albany" && (l.lat - 37.887).abs() < 0.01).expect("Albany CA");
+    assert!(alb.kind == LabelKind::City && (alb.lon + 122.297).abs() < 0.01);
+    // bigger places show from farther out
+    let berk = g.iter().find(|l| l.name == "Berkeley" && (l.lat - 37.87159).abs() < 1e-4).unwrap();
+    let emery = g.iter().find(|l| l.name == "Emeryville").unwrap();
+    assert!(berk.min_zoom < emery.min_zoom && emery.min_zoom <= 12.0 && berk.min_zoom >= 6.0, "{} {}", berk.min_zoom, emery.min_zoom);
+    // close over the East Bay, the small towns are placed
+    let c = cam(37.85, -122.27, 15.0);
+    let placed: Vec<&str> = gpui_hello::labels::place(&g, &c, 1600, 1000, 7.0, 14.0).iter().map(|p| g[p.idx].name.as_str()).collect();
+    assert!(placed.contains(&"Emeryville") && placed.contains(&"Piedmont"), "{placed:?}");
+}
+
+#[test]
+fn place_stays_fast_with_a_quarter_million_labels_up_close() {
+    // GeoNames gives ~245k cities; place() runs every frame, so it must cull before sorting.
+    let mut g = Vec::new();
+    for i in 0..250_000u32 {
+        let (a, b) = ((i % 500) as f64, (i / 500) as f64);
+        g.push(gpui_hello::labels::Label { name: format!("t{i}"), lat: -60.0 + a * 0.26, lon: -180.0 + b * 0.72, min_zoom: 6.0 + (i % 7) as f64, max_zoom: 99.0, kind: LabelKind::City });
+    }
+    g.push(gpui_hello::labels::Label { name: "Here".into(), lat: 30.4, lon: -95.6, min_zoom: 8.0, max_zoom: 99.0, kind: LabelKind::City });
+    let c = cam(30.4, -95.6, 60.0);
+    let _ = gpui_hello::labels::place(&g, &c, 1600, 1000, 7.0, 14.0);
+    let t0 = std::time::Instant::now();
+    let p = gpui_hello::labels::place(&g, &c, 1600, 1000, 7.0, 14.0);
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(p.iter().any(|p| g[p.idx].name == "Here"), "nearby label still placed");
+    assert!(ms < 5.0, "place() took {ms:.1} ms");
+}
+
+#[test]
+fn same_city_from_two_sources_is_labelled_once() {
+    // Natural Earth and GeoNames both list Houston, a few km apart.
+    let l = |lat: f64, lon: f64| gpui_hello::labels::Label { name: "Houston".into(), lat, lon, min_zoom: 4.0, max_zoom: 99.0, kind: LabelKind::City };
+    let g = vec![l(29.76, -95.37), l(29.80, -95.40)];
+    let p = gpui_hello::labels::place(&g, &cam(30.4, -95.6, 300.0), 1600, 1000, 7.0, 14.0);
+    assert_eq!(p.len(), 1);
+}
