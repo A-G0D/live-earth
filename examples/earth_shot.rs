@@ -136,7 +136,7 @@ fn main() {
         let mut buf = render_earth(&scene, &cam, w, h);
         if name == "bldg" {
             let b = gpui_hello::buildings::parse_osm(include_str!("../tests/data/osm_buildings.json")).unwrap();
-            gpui_hello::buildings::draw_buildings(&mut buf, w, h, &cam, &b, gpui_hello::geo::sun_dir(t));
+            gpui_hello::buildings::draw_buildings(&mut buf, w, h, &cam, &b, gpui_hello::geo::lla_to_xyz(cam.lat, cam.lon, 0.0).normalize());
         }
         eprintln!("{name}: {:.1} ms/frame", t0.elapsed().as_secs_f64() * 1e3);
         save(name, &buf, w, h);

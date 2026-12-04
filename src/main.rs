@@ -9,10 +9,10 @@ use gpui::{
     WindowOptions,
 };
 use gpui_hello::{
-    buildings::{draw_buildings, spawn_building_fetcher, Building},
+    buildings::{draw_buildings, merge_buildings, spawn_building_fetcher, Building},
     earth::{render_earth, EarthCam, EarthScene},
     earthnav::EarthNav,
-    geo::{lla_to_xyz, sun_dir},
+    geo::lla_to_xyz,
     gestures,
     gestures::Gesture,
     labels::{place, Label, LabelKind},
@@ -367,9 +367,16 @@ impl Render for Viewer {
             self.pending = pending;
             self.dirty = true;
         }
-        // Building lookups land from the background fetcher here; the newest wins.
+        // Building lookups land from the background fetcher here. Merge rather
+        // than replace so blocks fetched for an earlier camera position stay put.
         while let Ok((buildings, streets)) = self.bldg_rx.try_recv() {
-            self.buildings = buildings;
+            merge_buildings(
+                &mut self.buildings,
+                buildings,
+                self.nav.cam.lat,
+                self.nav.cam.lon,
+                20_000,
+            );
             self.labels.truncate(self.base_labels);
             self.labels.extend(streets);
             self.dirty = true;
@@ -459,13 +466,9 @@ impl Render for Viewer {
                 self.scene.lod_h = h;
                 let mut buf = render_earth(&self.scene, &self.nav.cam, rw, rh);
                 if self.nav.cam.alt_km < 3.0 {
-                    // Daylight mode has no night-side sun shading to borrow, so
-                    // light the facades from the camera's own up vector.
-                    let sun = if self.scene.daylight {
-                        lla_to_xyz(self.nav.cam.lat, self.nav.cam.lon, 0.0).normalize()
-                    } else {
-                        sun_dir(self.scene.unix_time)
-                    };
+                    // Below 3 km shading is always daylight, so light the facades from
+                    // the camera's own up vector rather than the sun.
+                    let sun = lla_to_xyz(self.nav.cam.lat, self.nav.cam.lon, 0.0).normalize();
                     draw_buildings(
                         &mut buf,
                         rw,

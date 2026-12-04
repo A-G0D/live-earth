@@ -139,6 +139,58 @@ pub fn cell_bbox(i: i64, j: i64) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Merges a freshly fetched batch into the buildings already on screen.
+///
+/// Each fetch only covers the cells around the camera, so assigning its result
+/// wholesale makes blocks blink out and back in as the camera moves between
+/// fetches. Instead, keep every block we already have, let a newly fetched copy
+/// replace an existing building with the same id (one copy per id), and add the
+/// rest. `cap` bounds memory: past it, keep the buildings whose first footprint
+/// node is nearest `(lat, lon)` by equirectangular distance, i.e. drop the
+/// blocks farthest out of view.
+pub fn merge_buildings(
+    have: &mut Vec<Building>,
+    new: Vec<Building>,
+    lat: f64,
+    lon: f64,
+    cap: usize,
+) {
+    let mut pos: HashMap<u64, usize> = have.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    for b in new {
+        match pos.get(&b.id) {
+            Some(&i) => have[i] = b,
+            None => {
+                pos.insert(b.id, have.len());
+                have.push(b);
+            }
+        }
+    }
+    if have.len() > cap {
+        let cos_lat = lat.to_radians().cos();
+        let dist2 = |b: &Building| match b.footprint.first() {
+            Some(&(blat, blon)) => {
+                let dlat = blat - lat;
+                let dlon = (blon - lon) * cos_lat;
+                dlat * dlat + dlon * dlon
+            }
+            None => f64::INFINITY,
+        };
+        let mut order: Vec<usize> = (0..have.len()).collect();
+        order.sort_by(|&a, &b| {
+            dist2(&have[a])
+                .partial_cmp(&dist2(&have[b]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        order.truncate(cap);
+        let mut keep = vec![false; have.len()];
+        for i in order {
+            keep[i] = true;
+        }
+        let mut it = keep.into_iter();
+        have.retain(|_| it.next().unwrap_or(false));
+    }
+}
+
 /// Fetches the 3x3 cell neighborhood around each requested point on a background
 /// thread and replies with the deduplicated buildings it finds. Cells are cached
 /// on disk under `cache_dir` and in memory for the lifetime of the thread.

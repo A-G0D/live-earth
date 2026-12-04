@@ -176,3 +176,18 @@ mod fetch {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test] fn building_updates_merge_instead_of_replacing() {
+    use gpui_hello::buildings::{merge_buildings, Building};
+    let b = |id: u64, lat: f64| Building { id, footprint: vec![(lat, 0.0), (lat + 1e-4, 0.0), (lat + 1e-4, 1e-4)], height_m: 10.0, min_height_m: 0.0 };
+    let mut have = vec![b(1, 0.0), b(2, 0.001)];
+    merge_buildings(&mut have, vec![b(2, 0.001), b(3, 0.002)], 0.0, 0.0, 10);
+    let mut ids: Vec<u64> = have.iter().map(|x| x.id).collect();
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3], "old blocks stay, duplicates collapse");
+    // over the cap, the buildings farthest from the camera go first
+    merge_buildings(&mut have, vec![b(4, 0.5), b(5, 0.0005)], 0.0, 0.0, 3);
+    let mut ids: Vec<u64> = have.iter().map(|x| x.id).collect();
+    ids.sort();
+    assert_eq!(ids, [1, 2, 5]);
+}

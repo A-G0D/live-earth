@@ -219,12 +219,12 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             let water = 1.0 - smoothstep(0.02, 0.06, albedo[0].max(albedo[1]).max(albedo[2]));
 
             let ns = n.dot(sun);
-            let day = if scene.daylight { 1.0 } else { smoothstep(-0.05, 0.1, ns) };
-            let lit = if scene.daylight {
-                1.0
-            } else {
-                0.02 + 0.98 * day * ns.max(0.0).powf(0.8) + 0.15 * day
-            };
+            // Close up the ground is all daylight, fading into real day/night with the same
+            // range the night lights use, so the two hand over without a seam.
+            let dl = if scene.daylight { 1.0 } else { 1.0 - smoothstep(150.0, 500.0, m_per_px) };
+            let day = dl + (1.0 - dl) * smoothstep(-0.05, 0.1, ns);
+            let lit = dl * 1.0
+                + (1.0 - dl) * (0.02 + 0.98 * day * ns.max(0.0).powf(0.8) + 0.15 * day);
             // atmosphere: thin at the disc centre, thick toward the limb (long slant path); a flat
             // distance term washed the whole globe out
             let haze = 0.45 * (1.0 - cosd).powi(3) * day;
@@ -241,7 +241,7 @@ fn shade(scene: &EarthScene, view: &View, sun: DVec3, x: usize, y: usize, w: usi
             for i in 0..3 {
                 col[i] += SKY[i] * scatter + [1.0, 0.95, 0.85][i] * spec;
             }
-            if !scene.daylight {
+            if dl < 1.0 {
                 let tex = scene.night.as_ref().map(|night| {
                     let c = night.sample(to_vec3(n), tex_lod(night));
                     [c.x as f64, c.y as f64, c.z as f64]

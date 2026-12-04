@@ -198,3 +198,18 @@ impl Imagery for Grey {
     let far = px(&render_earth(&scene, &cam(-slat, slon + 180., 20000.), W, H), W / 2, H / 2);
     assert!(far[2] > 40 && far[2] > 2 * far[0], "far: whole-globe map {far:?}");
 }
+
+#[test] fn close_up_is_uniform_daylight() {
+    // Once night lights fade out (< 150 m/px) day/night shading goes too: close-up ground
+    // renders exactly as daylight mode, so the night side is not a dark smear.
+    let t = 1782043200.;
+    let (slat, slon) = xyz_to_ll(sun_dir(t));
+    let shot = |daylight, alt| {
+        let scene = EarthScene { unix_time: t, daylight, imagery: Some(Arc::new(Grey(0.3))), ..EarthScene::default() };
+        px(&render_earth(&scene, &cam(-slat, slon + 180., alt), W, H), W / 2, H / 2)
+    };
+    let (real, day) = (shot(false, 15.0), shot(true, 15.0)); // ~144 m/px
+    for i in 0..3 { assert!((real[i] as i32 - day[i] as i32).abs() <= 6, "close-up {real:?} vs daylight {day:?}"); }
+    let (real, day) = (shot(false, 300.0), shot(true, 300.0)); // ~2.9 km/px: real night
+    assert!(lum3(real) * 3 < lum3(day), "far night side stays dark: {real:?} vs {day:?}");
+}
