@@ -44,3 +44,39 @@ fn at(buf: &[u8], x: usize, y: usize) -> [u8; 3] { let i = (y * W + x) * 4; [buf
     assert_eq!(pick(&cam(), W, H, &m, W as f64 / 2. + 3., H as f64 / 2.), Some(0));
     assert_eq!(pick(&cam(), W, H, &m, 10., 10.), None);
 }
+
+fn bbox(buf: &[u8]) -> (usize, usize, usize) {
+    let lit: Vec<(usize, usize)> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| at(buf, x, y) != [0, 0, 0]).collect();
+    if lit.is_empty() { return (0, 0, 0); }
+    let w = lit.iter().map(|p| p.0).max().unwrap() - lit.iter().map(|p| p.0).min().unwrap();
+    let h = lit.iter().map(|p| p.1).max().unwrap() - lit.iter().map(|p| p.1).min().unwrap();
+    (lit.len(), w, h)
+}
+#[test] fn plane_3d_is_a_shaded_shape_oriented_by_heading() {
+    // top-down at 3 km over the plane (at 1 km), north up
+    let c = EarthCam { lat: 40., lon: -100., alt_km: 3., heading_deg: 0., tilt_deg: 0., fov_y_deg: 60. };
+    let shot = |hdg: f64| {
+        let mut buf = vec![0u8; W * H * 4];
+        let n = draw_planes_3d(&mut buf, W, H, &c, &[Plane3d { pos: lla_to_xyz(40., -100., 1.0), heading_deg: hdg, color: [255, 200, 40] }]);
+        assert_eq!(n, 1);
+        buf
+    };
+    let (n_e, w_e, h_e) = bbox(&shot(90.));
+    let (n_n, w_n, h_n) = bbox(&shot(0.));
+    assert!(n_e > 30 && n_n > 30, "visible: {n_e} {n_n} px");
+    assert!(n_e < W * H / 4, "not a screen-filling blob: {n_e}");
+    // fuselage longer than wingspan-in-silhouette is not guaranteed, so compare the two headings
+    assert!((w_e as i64 - h_e as i64) * (w_n as i64 - h_n as i64) <= 0 && (w_e, h_e) != (w_n, h_n), "rotates with heading: east {w_e}x{h_e} north {w_n}x{h_n}");
+    // more than one shade: faces lit differently
+    let buf = shot(45.);
+    let mut shades: Vec<[u8; 3]> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| at(&buf, x, y)).filter(|p| *p != [0, 0, 0]).collect();
+    shades.sort(); shades.dedup();
+    assert!(shades.len() >= 2, "shaded, not flat: {shades:?}");
+}
+#[test] fn plane_3d_behind_globe_not_drawn() {
+    let c = EarthCam { lat: 40., lon: -100., alt_km: 3., heading_deg: 0., tilt_deg: 0., fov_y_deg: 60. };
+    let mut buf = vec![0u8; W * H * 4];
+    let n = draw_planes_3d(&mut buf, W, H, &c, &[Plane3d { pos: lla_to_xyz(-40., 80., 10.0), heading_deg: 0., color: [255, 255, 255] }]);
+    assert_eq!(n, 0);
+    assert!(buf.iter().all(|&b| b == 0));
+}

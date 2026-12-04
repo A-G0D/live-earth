@@ -290,7 +290,7 @@ pub fn spawn_building_fetcher(
 }
 
 /// Camera basis matching `earth::View`, used to project building geometry.
-struct CamView {
+pub(crate) struct CamView {
     eye: DVec3,
     fwd: DVec3,
     right: DVec3,
@@ -301,7 +301,7 @@ struct CamView {
 }
 
 impl CamView {
-    fn new(cam: &EarthCam, w: usize, h: usize) -> Option<CamView> {
+    pub(crate) fn new(cam: &EarthCam, w: usize, h: usize) -> Option<CamView> {
         if w == 0 || h == 0 || !(cam.fov_y_deg > 0.0 && cam.fov_y_deg < 180.0) {
             return None;
         }
@@ -330,7 +330,7 @@ impl CamView {
     }
 
     /// Screen position and camera-forward depth of a world point.
-    fn project(&self, p: DVec3) -> Option<(f64, f64, f64)> {
+    pub(crate) fn project(&self, p: DVec3) -> Option<(f64, f64, f64)> {
         let v = p - self.eye;
         let z = v.dot(self.fwd);
         if z < 1e-6 {
@@ -371,7 +371,7 @@ fn shade(albedo: [f64; 3], light: f64) -> [u8; 4] {
 }
 
 /// Rasterizes one depth-tested triangle; `verts` are screen `(x, y, z)`.
-fn raster_triangle(
+pub(crate) fn raster_triangle(
     depth: &mut [f32],
     buf: &mut [u8],
     w: usize,

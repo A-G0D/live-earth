@@ -272,6 +272,24 @@ pub fn spawn_adsblol(center: Arc<Mutex<(f64, f64, bool)>>, tx: Sender<Vec<Plane>
     });
 }
 
+/// Poll ADSB.lol military aircraft every two minutes and forward them with
+/// callsigns prefixed `MIL ` so the viewer can colour them distinctly.
+pub fn spawn_adsb_mil(tx: Sender<Vec<Plane>>) {
+    std::thread::spawn(move || loop {
+        if let Some(body) = curl("https://api.adsb.lol/v2/mil") {
+            if let Ok(mut v) = parse_adsblol(&body) {
+                for p in &mut v {
+                    p.callsign = format!("MIL {}", p.callsign);
+                }
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    });
+}
+
 /// Return the CelesTrak CSV, refreshing `cache_path` when older than two hours.
 pub fn fetch_celestrak(cache_path: &Path) -> Result<String, String> {
     let fresh = std::fs::metadata(cache_path)

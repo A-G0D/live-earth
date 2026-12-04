@@ -11,3 +11,4 @@ pub mod markers;
 pub mod sgp4;
 pub mod streetview;
 pub mod tiles;
+pub mod vehicles;

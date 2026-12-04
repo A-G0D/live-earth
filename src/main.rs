@@ -16,11 +16,12 @@ use gpui_hello::{
     gestures,
     gestures::Gesture,
     labels::{place, Label, LabelKind},
-    live::{fetch_celestrak, merge, spawn_adsblol, spawn_opensky, Plane, SatSet},
-    markers::{draw_markers, pick, Marker},
+    live::{fetch_celestrak, merge, spawn_adsb_mil, spawn_adsblol, spawn_opensky, Plane, SatSet},
+    markers::{draw_markers, draw_planes_3d, pick, Marker, Plane3d},
     render3d::Texture,
     streetview::{pano_to_enter, render_pano, spawn_pano_fetcher, Pano, PanoImage},
     tiles::{spawn_fetcher, TileCache},
+    vehicles::{countdown, spawn_launches, spawn_vehicles, Kind, Launch, Vehicle},
 };
 
 const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
@@ -85,6 +86,12 @@ struct Viewer {
     frame_ms: f32,
     planes: Vec<Plane>,
     plane_rx: mpsc::Receiver<Vec<Plane>>,
+    /// Boats and trains from the surface-vehicle poller.
+    vehicles: Vec<Vehicle>,
+    vehicle_rx: mpsc::Receiver<Vec<Vehicle>>,
+    /// Upcoming rocket launches (pads and countdown).
+    launches: Vec<Launch>,
+    launch_rx: mpsc::Receiver<Vec<Launch>>,
     sats: Option<SatSet>,
     sat_rx: mpsc::Receiver<SatSet>,
     adsb_center: Arc<Mutex<(f64, f64, bool)>>,
@@ -154,7 +161,13 @@ impl Viewer {
         let (plane_tx, plane_rx) = mpsc::channel();
         let adsb_center = Arc::new(Mutex::new((0.0, 0.0, false)));
         spawn_opensky(plane_tx.clone());
-        spawn_adsblol(adsb_center.clone(), plane_tx);
+        spawn_adsblol(adsb_center.clone(), plane_tx.clone());
+        spawn_adsb_mil(plane_tx);
+
+        let (vehicle_tx, vehicle_rx) = mpsc::channel();
+        spawn_vehicles(vehicle_tx);
+        let (launch_tx, launch_rx) = mpsc::channel();
+        spawn_launches(launch_tx);
 
         // Street view: one worker turns requested points into nearby panoramas.
         let (pano_req, pano_req_rx) = mpsc::channel();
@@ -214,6 +227,10 @@ impl Viewer {
             frame_ms: 0.0,
             planes: Vec::new(),
             plane_rx,
+            vehicles: Vec::new(),
+            vehicle_rx,
+            launches: Vec::new(),
+            launch_rx,
             sats: None,
             sat_rx,
             adsb_center,
@@ -309,20 +326,68 @@ impl Viewer {
                 }
             }
         }
+        // Close to the ground, aircraft become 3D models instead of flat icons.
+        let mut planes_3d = Vec::new();
         if self.show_planes {
             for (i, p) in self.planes.iter().enumerate() {
                 let (lat, lon, alt_m) = p.at(now);
                 let alt_km = alt_m / 1000.0;
+                let pos = lla_to_xyz(lat, lon, alt_km);
+                let color = if p.callsign.starts_with("MIL ") {
+                    [255, 70, 60]
+                } else if p.on_ground {
+                    [160, 160, 160]
+                } else {
+                    [255, 200, 40]
+                };
+                // Keep the marker (so clicking still works) but hide its 2D icon
+                // when the 3D model is drawn in its place.
+                let size = if self.nav.cam.alt_km < 50.0 {
+                    planes_3d.push(Plane3d {
+                        pos,
+                        heading_deg: p.heading_deg,
+                        color,
+                    });
+                    0.0
+                } else {
+                    0.9 + 3.0 * near
+                };
                 self.last_markers.push(Marker {
-                    pos: lla_to_xyz(lat, lon, alt_km),
-                    color: if p.on_ground { [160, 160, 160] } else { [255, 200, 40] },
-                    size: 0.9 + 3.0 * near,
+                    pos,
+                    color,
+                    size,
                     heading_deg: Some(p.heading_deg),
                 });
                 self.marker_src.push((false, i));
             }
+            // Surface vehicles ride on the same toggle as aircraft. They are
+            // pushed after the planes and never enter `marker_src`, so `pick`
+            // ignores them.
+            for v in &self.vehicles {
+                self.last_markers.push(Marker {
+                    pos: lla_to_xyz(v.lat, v.lon, 0.0),
+                    color: match v.kind {
+                        Kind::Boat => [60, 200, 255],
+                        Kind::Train => [80, 255, 120],
+                    },
+                    size: 0.9 + 3.0 * near,
+                    heading_deg: Some(v.heading_deg),
+                });
+            }
+        }
+        // Launch pads are drawn regardless of the aircraft toggle.
+        for l in &self.launches {
+            self.last_markers.push(Marker {
+                pos: lla_to_xyz(l.lat, l.lon, 0.0),
+                color: [255, 120, 255],
+                size: 2.0,
+                heading_deg: None,
+            });
         }
         draw_markers(buf, w, h, &self.nav.cam, &self.last_markers);
+        if !planes_3d.is_empty() {
+            draw_planes_3d(buf, w, h, &self.nav.cam, &planes_3d);
+        }
         self.marker_px = (w, h);
     }
 
@@ -511,6 +576,18 @@ impl Render for Viewer {
         }
         if let Some(sel) = self.selection_text() {
             overlay = overlay.child(sel);
+        }
+        if let Some(l) = self
+            .launches
+            .iter()
+            .filter(|l| l.net_unix > unix_now() - 3600.0) // LL2 "upcoming" keeps just-flown launches
+            .min_by(|a, b| a.net_unix.total_cmp(&b.net_unix))
+        {
+            overlay = overlay.child(format!(
+                "{}  {}",
+                l.name,
+                countdown(unix_now(), l.net_unix)
+            ));
         }
         let attribution = "Imagery © Esri, Vantor, Earthstar Geographics, GIS User Community · NASA GIBS · NASA Blue/Black Marble · OpenSky Network · adsb.lol (ODbL) · CelesTrak";
         let attribution = if self.street.is_none()
@@ -810,6 +887,14 @@ fn main() {
                                         }
                                         while let Ok(s) = view.sat_rx.try_recv() {
                                             view.sats = Some(s);
+                                            got = true;
+                                        }
+                                        while let Ok(v) = view.vehicle_rx.try_recv() {
+                                            view.vehicles = v;
+                                            got = true;
+                                        }
+                                        while let Ok(v) = view.launch_rx.try_recv() {
+                                            view.launches = v;
                                             got = true;
                                         }
                                         let cam = &view.nav.cam;
