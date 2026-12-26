@@ -97,9 +97,17 @@ fn hammer(caches: &[&TileCache]) -> f64 {
     assert!(two < 2.0 * one, "two caches {two:.3}s vs one {one:.3}s");
 }
 
+fn jpeg(f: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(256, 256, |x, y| image::Rgb(f(x, y)));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
+}
+
 #[test] fn esri_placeholder_tile_falls_back_and_is_not_refetched() {
-    let ph = std::fs::read("tests/data/esri_placeholder.jpg").unwrap(); // "Map data not yet available"
-    let real = std::fs::read("tests/data/esri_z20_sf.jpg").unwrap();
+    // flat grey with a band of "text", like the server's "Map data not yet available" image
+    let ph = jpeg(|x, y| if (120..136).contains(&y) && (x / 4) % 2 == 0 { [90; 3] } else { [204; 3] });
+    let real = jpeg(|x, y| [x as u8, y as u8, 96]);
     let dir = tmp("ph");
     let c = TileCache::new(dir.clone(), "x/{z}/{y}/{x}", 20, 64);
     let (lat, lon) = (37.8080, -122.4177);
